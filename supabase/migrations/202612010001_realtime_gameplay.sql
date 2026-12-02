@@ -4,7 +4,8 @@ alter table public.game_rooms
   add column if not exists team_mode boolean not null default false,
   add column if not exists active_session_id uuid;
 alter table public.game_sessions
-  add column if not exists turn_started_at timestamptz not null default now();
+  add column if not exists turn_started_at timestamptz not null default now(),
+  add column if not exists public_state jsonb not null default '{}'::jsonb;
 
 create table if not exists public.private_game_states (
   session_id uuid primary key references public.game_sessions(id) on delete cascade,
