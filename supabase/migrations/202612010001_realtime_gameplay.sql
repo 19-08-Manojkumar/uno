@@ -33,7 +33,7 @@ begin
   if room_team_mode and room_max_players <> 4 then raise exception 'team mode requires four players'; end if;
   insert into public.player_profiles (id, username) values (auth.uid(), 'Player') on conflict (id) do nothing;
   loop
-    new_code := upper(substr(encode(gen_random_bytes(8), 'hex'), 1, 6));
+    new_code := upper(substr(encode(extensions.gen_random_bytes(8), 'hex'), 1, 6));
     exit when not exists (select 1 from public.game_rooms where code = new_code);
   end loop;
   insert into public.game_rooms (code, host_id, max_players, starting_cards, house_rules, team_mode)
