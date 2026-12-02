@@ -1,0 +1,800 @@
+export type Color = "red" | "blue" | "green" | "yellow" | "wild";
+export type CardKind =
+  | "number"
+  | "skip"
+  | "skipAll"
+  | "reverse"
+  | "draw2"
+  | "draw4"
+  | "draw6"
+  | "draw10"
+  | "drawAll"
+  | "drawPile"
+  | "wild"
+  | "wild4";
+
+export type HouseRules = {
+  stacking: boolean;
+  stackWild4: boolean;
+  skipAll: boolean;
+  drawAll: boolean;
+  draw6: boolean;
+  draw10: boolean;
+  drawUntilPlayable: boolean;
+  forcedPlay: boolean;
+  sevenZero: boolean;
+  unoPenalty: boolean;
+};
+
+export const DEFAULT_RULES: HouseRules = {
+  stacking: false,
+  stackWild4: false,
+  skipAll: false,
+  drawAll: false,
+  draw6: false,
+  draw10: false,
+  drawUntilPlayable: false,
+  forcedPlay: false,
+  sevenZero: false,
+  unoPenalty: true,
+};
+
+export const MERCY_HAND_LIMIT = 24;
+
+export type Card = { id: string; color: Color; kind: CardKind; value: number | null };
+export type UnoPlayer = {
+  id: string;
+  name: string;
+  avatar: string;
+  hand: Card[];
+  saidUno: boolean;
+  connected?: boolean;
+  eliminated?: boolean;
+  placement?: number;
+};
+export type GameState = {
+  players: UnoPlayer[];
+  drawPile: Card[];
+  /** Cards still available to be recycled into the draw pile. */
+  discardPile: Card[];
+  /** Persistent history used by the table UI, including cards recycled later. */
+  playedHistory: Card[];
+  currentColor: Color;
+  turnIndex: number;
+  direction: 1 | -1;
+  pendingDraw: number;
+  pendingKind?: CardKind;
+  pendingColorSelection?: { playerId: string; cardId: string };
+  pendingWinnerId?: string;
+  /** A drawn playable card is the only card that may be played this turn. */
+  drawnCardId?: string;
+  /** House rule: a playable drawn card cannot be declined. */
+  forcedCardId?: string;
+  lastPlayerId?: string;
+  unoPendingPlayerId?: string;
+  rules: HouseRules;
+  status: "playing" | "won";
+  winnerId?: string;
+  lastAction: string;
+};
+
+export type PlayValidation = { valid: boolean; error?: string; requiresColor?: boolean };
+
+const COLORS: Exclude<Color, "wild">[] = ["red", "blue", "green", "yellow"];
+const PENALTY_KINDS: CardKind[] = ["draw2", "draw4", "wild4", "draw6", "draw10", "drawPile"];
+
+export function makeDeck(rules: HouseRules = DEFAULT_RULES): Card[] {
+  const cards: Card[] = [];
+  COLORS.forEach((color) => {
+    cards.push({ id: `${color}-0`, color, kind: "number", value: 0 });
+    for (let n = 1; n <= 9; n++) {
+      cards.push({ id: `${color}-${n}-a`, color, kind: "number", value: n });
+      cards.push({ id: `${color}-${n}-b`, color, kind: "number", value: n });
+    }
+    ( ["skip", "reverse", "draw2"] as const).forEach((kind) => {
+      cards.push({ id: `${color}-${kind}-a`, color, kind, value: null });
+      cards.push({ id: `${color}-${kind}-b`, color, kind, value: null });
+    });
+    // One fixed-color +4 per color. Unlike Wild +4, these keep their color.
+    cards.push({ id: `${color}-draw4`, color, kind: "draw4", value: null });
+    if (rules.skipAll) cards.push({ id: `${color}-skipAll`, color, kind: "skipAll", value: null });
+    if (rules.drawAll) cards.push({ id: `${color}-drawAll`, color, kind: "drawAll", value: null });
+  });
+  for (let i = 0; i < 4; i++) {
+    cards.push({ id: `wild-${i}`, color: "wild", kind: "wild", value: null });
+    cards.push({ id: `wild4-${i}`, color: "wild", kind: "wild4", value: null });
+  }
+  const optionalWildCards: Array<[keyof HouseRules, CardKind]> = [
+    ["draw6", "draw6"],
+    ["draw10", "draw10"],
+    ["drawUntilPlayable", "drawPile"],
+  ];
+  optionalWildCards.forEach(([rule, kind]) => {
+    if (!rules[rule]) return;
+    for (let i = 0; i < 4; i++) cards.push({ id: `${kind}-${i}`, color: "wild", kind, value: null });
+  });
+  return cards;
+}
+
+export function shuffle<T>(items: T[], random = Math.random): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+const nextIndexFor = (index: number, direction: 1 | -1, count: number, steps = 1) =>
+  (index + direction * steps % count + count) % count;
+
+function activePlayerCount(state: GameState): number {
+  return state.players.filter((player) => !player.eliminated).length;
+}
+
+function nextIndexFrom(state: GameState, fromIndex: number, steps = 1): number {
+  const count = state.players.length;
+  if (count === 0) return 0;
+  if (activePlayerCount(state) <= 1) return nextIndexFor(fromIndex, state.direction, count, steps);
+  let cursor = fromIndex;
+  let remaining = Math.max(1, steps);
+  while (remaining > 0) {
+    for (let guard = 0; guard < count; guard++) {
+      cursor = nextIndexFor(cursor, state.direction, count, 1);
+      if (!state.players[cursor]?.eliminated) break;
+    }
+    remaining--;
+  }
+  return cursor;
+}
+
+export function startGame(
+  players: Omit<UnoPlayer, "hand" | "saidUno">[],
+  startingCards = 7,
+  roomRules: HouseRules = DEFAULT_RULES,
+): GameState {
+  if (players.length < 2) throw new Error("A game needs at least two players.");
+  const rules = { ...DEFAULT_RULES, ...roomRules };
+  let deck = shuffle(makeDeck(rules));
+  const fullPlayers: UnoPlayer[] = players.map((player) => ({
+    ...player,
+    hand: [],
+    saidUno: false,
+    connected: player.connected ?? true,
+    eliminated: false,
+    placement: undefined,
+  }));
+  const handSize = Math.max(0, Math.min(Math.floor(startingCards), 20));
+  for (let cardIndex = 0; cardIndex < handSize; cardIndex++) {
+    fullPlayers.forEach((player) => {
+      const card = deck.pop();
+      if (card) player.hand.push(card);
+    });
+  }
+
+  let first = deck.pop();
+  if (!first) throw new Error("The deck could not provide a starting discard.");
+  const excludedOpeningCards: CardKind[] = ["wild4", "draw4", "draw6", "draw10", "drawAll", "skipAll", "drawPile"];
+  while (excludedOpeningCards.includes(first.kind)) {
+    deck.unshift(first);
+    deck = shuffle(deck);
+    first = deck.pop();
+    if (!first) throw new Error("The deck could not provide a starting discard.");
+  }
+
+  const state: GameState = {
+    players: fullPlayers,
+    drawPile: deck,
+    discardPile: [first],
+    playedHistory: [first],
+    currentColor: first.color === "wild" ? COLORS[Math.floor(Math.random() * COLORS.length)] : first.color,
+    turnIndex: 0,
+    direction: 1,
+    pendingDraw: 0,
+    rules,
+    status: "playing",
+    lastAction: "The arena is live. Match the color, number, or symbol.",
+  };
+
+  if (first.kind === "reverse") {
+    state.direction = -1;
+    // In a two-player game Reverse behaves like Skip.
+    state.turnIndex = players.length === 2 ? 1 : players.length - 1;
+  } else if (first.kind === "skip") {
+    state.turnIndex = 1;
+  } else if (first.kind === "draw2" || first.kind === "draw4") {
+    drawPenalty(state, 0, first.kind === "draw2" ? 2 : 4);
+    state.turnIndex = 1;
+    state.lastAction = `${players[0].name} draws ${first.kind === "draw2" ? 2 : 4} to start and loses the turn.`;
+  }
+  return state;
+}
+
+export function activePlayer(state: GameState): UnoPlayer {
+  return state.players[state.turnIndex];
+}
+
+export function isDrawCard(card: Card): boolean {
+  return PENALTY_KINDS.includes(card.kind);
+}
+
+function cardEnabled(card: Card, rules: HouseRules): boolean {
+  if (card.kind === "skipAll") return rules.skipAll;
+  if (card.kind === "drawAll") return rules.drawAll;
+  if (card.kind === "draw6") return rules.draw6;
+  if (card.kind === "draw10") return rules.draw10;
+  if (card.kind === "drawPile") return rules.drawUntilPlayable;
+  return true;
+}
+
+function drawKindFamily(kind: CardKind): CardKind {
+  return kind === "draw4" || kind === "wild4" ? "draw4" : kind;
+}
+
+function canStack(card: Card, state: GameState): boolean {
+  if (!state.rules.stacking || !isDrawCard(card)) return false;
+  const pendingKind = state.pendingKind ?? "draw2";
+  if (drawKindFamily(pendingKind) === "draw4" || drawKindFamily(card.kind) === "draw4") {
+    return state.rules.stackWild4 && drawKindFamily(card.kind) === drawKindFamily(pendingKind);
+  }
+  return card.kind === pendingKind;
+}
+
+function canMatchCard(card: Card, state: GameState): boolean {
+  if (state.status !== "playing" || state.pendingColorSelection || !cardEnabled(card, state.rules)) return false;
+  if (state.forcedCardId && card.id !== state.forcedCardId) return false;
+  if (state.drawnCardId && card.id !== state.drawnCardId) return false;
+  if (state.pendingDraw > 0) return canStack(card, state);
+
+  const top = state.discardPile[state.discardPile.length - 1];
+  if (!top) return false;
+  const sameAction = card.kind !== "number" && top.kind !== "number" &&
+    drawKindFamily(card.kind) === drawKindFamily(top.kind);
+  const sameNumber = card.kind === "number" && top.kind === "number" && card.value === top.value;
+  return card.color === "wild" || card.color === state.currentColor || sameAction || sameNumber;
+}
+
+/** Central validation used by both the UI and the state transition. */
+export function validatePlay(state: GameState, playerId: string, cardId: string): PlayValidation {
+  if (state.status !== "playing") return { valid: false, error: "This round is already over." };
+  if (state.pendingColorSelection) return { valid: false, error: "Choose a color before the next action." };
+  const player = activePlayer(state);
+  if (!player || player.eliminated || player.id !== playerId) return { valid: false, error: "It is not your turn." };
+  const card = player.hand.find((item) => item.id === cardId);
+  if (!card) return { valid: false, error: "That card is not in your hand." };
+  if (!canMatchCard(card, state)) {
+    if (state.pendingDraw > 0) {
+      return { valid: false, error: `Stack a matching ${displayCard({ ...card, kind: state.pendingKind || "draw2" })} or draw ${state.pendingDraw}.` };
+    }
+    return { valid: false, error: "Match the active color, number, or symbol." };
+  }
+  return { valid: true, requiresColor: card.color === "wild" };
+}
+
+export function canPlay(card: Card, state: GameState, playerId = activePlayer(state)?.id): boolean {
+  const active = activePlayer(state);
+  if (!playerId || !active || active.eliminated || playerId !== active.id) return false;
+  return canMatchCard(card, state);
+}
+
+function nextIndex(state: GameState, steps = 1): number {
+  return nextIndexFrom(state, state.turnIndex, steps);
+}
+
+function refillIfNeeded(state: GameState): void {
+  if (state.drawPile.length > 0 || state.discardPile.length <= 1) return;
+  const top = state.discardPile[state.discardPile.length - 1];
+  state.drawPile = shuffle(state.discardPile.slice(0, -1));
+  state.discardPile = [top];
+}
+
+function penaltyFor(card: Card): number {
+  if (card.kind === "draw2") return 2;
+  if (card.kind === "draw4" || card.kind === "wild4") return 4;
+  if (card.kind === "draw6") return 6;
+  if (card.kind === "draw10") return 10;
+  return 0;
+}
+
+function cloneState(state: GameState): GameState {
+  return {
+    ...state,
+    players: state.players.map((player) => ({ ...player, hand: [...player.hand] })),
+    drawPile: [...state.drawPile],
+    discardPile: [...state.discardPile],
+    playedHistory: [...state.playedHistory],
+    pendingColorSelection: state.pendingColorSelection ? { ...state.pendingColorSelection } : undefined,
+  };
+}
+
+function drawOne(next: GameState, playerIndex: number): Card | undefined {
+  refillIfNeeded(next);
+  const card = next.drawPile.pop();
+  if (card) {
+    next.players[playerIndex].hand.push(card);
+    next.players[playerIndex].saidUno = false;
+  }
+  return card;
+}
+
+function drawPenalty(next: GameState, playerIndex: number, amount: number): number {
+  let drawn = 0;
+  for (let i = 0; i < amount; i++) {
+    if (drawOne(next, playerIndex)) drawn++;
+    else break;
+  }
+  return drawn;
+}
+
+function applyMercyIfOverLimit(next: GameState, playerIndex: number): string {
+  const player = next.players[playerIndex];
+  if (!player || player.eliminated || player.hand.length <= MERCY_HAND_LIMIT) return "";
+  const placement = activePlayerCount(next);
+  player.eliminated = true;
+  player.placement = placement;
+  player.saidUno = false;
+  if (next.unoPendingPlayerId === player.id) next.unoPendingPlayerId = undefined;
+  if (next.turnIndex === playerIndex) {
+    next.drawnCardId = undefined;
+    next.forcedCardId = undefined;
+  }
+  if (player.hand.length > 0) {
+    next.drawPile.unshift(...shuffle(player.hand));
+    player.hand = [];
+  }
+  return `${player.name} exceeded ${MERCY_HAND_LIMIT} cards and is out (#${placement} Last).`;
+}
+
+function enforceUnoCall(next: GameState): string {
+  if (!next.unoPendingPlayerId) return "";
+  const missedIndex = next.players.findIndex((player) => player.id === next.unoPendingPlayerId);
+  next.unoPendingPlayerId = undefined;
+  if (missedIndex < 0 || !next.rules.unoPenalty || next.players[missedIndex].eliminated) return "";
+  drawPenalty(next, missedIndex, 2);
+  next.players[missedIndex].saidUno = false;
+  const mercyNote = applyMercyIfOverLimit(next, missedIndex);
+  return `${next.players[missedIndex].name} missed UNO and draws 2.${mercyNote ? ` ${mercyNote}` : ""}`;
+}
+
+function canDrawState(state: GameState, playerId: string): boolean {
+  const active = activePlayer(state);
+  if (state.status !== "playing" || !active || active.eliminated || active.id !== playerId ||
+    state.pendingColorSelection || state.forcedCardId || state.drawnCardId) return false;
+  if (state.pendingDraw > 0 || !state.rules.drawUntilPlayable) return true;
+  const hand = active.hand;
+  return !hand.some((held) => canMatchCard(held, state));
+}
+
+export function canDraw(state: GameState, playerId: string): boolean {
+  return canDrawState(state, playerId);
+}
+
+function finishWinner(state: GameState, winnerId?: string): GameState {
+  if (!winnerId) return state;
+  const winnerIndex = state.players.findIndex((player) => player.id === winnerId);
+  if (winnerIndex < 0) return state;
+  const players = state.players.map((player, index) =>
+    index === winnerIndex ? { ...player, placement: 1 } : player,
+  );
+  const winner = players[winnerIndex];
+  return {
+    ...state,
+    players,
+    status: "won",
+    winnerId,
+    pendingWinnerId: undefined,
+    pendingDraw: 0,
+    pendingKind: undefined,
+    pendingColorSelection: undefined,
+    drawnCardId: undefined,
+    forcedCardId: undefined,
+    lastAction: `${winner.name} wins the round!`,
+  };
+}
+
+function finalizeAfterEliminations(next: GameState, note = ""): GameState {
+  if (next.pendingWinnerId) {
+    const won = finishWinner(next, next.pendingWinnerId);
+    if (note) won.lastAction = `${note} ${won.lastAction}`;
+    return won;
+  }
+  const survivors = next.players.filter((player) => !player.eliminated);
+  if (survivors.length === 1) {
+    const won = finishWinner(next, survivors[0].id);
+    if (note) won.lastAction = `${note} ${won.lastAction}`;
+    return won;
+  }
+  return next;
+}
+
+function applySevenZero(next: GameState, actorIndex: number, card: Card): void {
+  if (!next.rules.sevenZero || card.kind !== "number") return;
+  if (card.value === 7 && activePlayerCount(next) > 1) {
+    const targetIndex = nextIndexFrom(next, actorIndex, 1);
+    if (targetIndex !== actorIndex && !next.players[targetIndex]?.eliminated) {
+      [next.players[actorIndex].hand, next.players[targetIndex].hand] = [next.players[targetIndex].hand, next.players[actorIndex].hand];
+      next.players[actorIndex].saidUno = false;
+      next.players[targetIndex].saidUno = false;
+      next.lastAction += ` ${next.players[actorIndex].name} swapped hands with ${next.players[targetIndex].name}.`;
+    }
+  }
+  if (card.value === 0) {
+    const activeIndices = next.players
+      .map((player, idx) => ({ player, idx }))
+      .filter(({ player }) => !player.eliminated)
+      .map(({ idx }) => idx);
+    if (activeIndices.length > 1) {
+      const hands = activeIndices.map((idx) => next.players[idx].hand);
+      activeIndices.forEach((targetIdx, pos) => {
+        const sourcePos = (pos - next.direction + activeIndices.length) % activeIndices.length;
+        next.players[targetIdx].hand = hands[sourcePos];
+        next.players[targetIdx].saidUno = false;
+      });
+      next.lastAction += " Hands rotated around the table.";
+    }
+  }
+}
+
+function resolveCardEffect(next: GameState, actorIndex: number, card: Card): GameState {
+  applySevenZero(next, actorIndex, card);
+  const actorNow = next.players[actorIndex];
+  if (!actorNow.eliminated && actorNow.hand.length === 1 && !actorNow.saidUno) {
+    next.unoPendingPlayerId = actorNow.id;
+    actorNow.saidUno = false;
+  }
+
+  if (card.kind === "reverse") {
+    next.direction = (next.direction * -1) as 1 | -1;
+    const liveCount = activePlayerCount(next);
+    next.turnIndex = nextIndexFrom(next, actorIndex, liveCount === 2 ? 2 : 1);
+    next.lastAction += liveCount === 2 ? " Direction reversed; in a two-player game you play again." : " Direction reversed.";
+  } else if (card.kind === "skip") {
+    const skippedIndex = nextIndexFrom(next, actorIndex, 1);
+    next.turnIndex = nextIndexFrom(next, actorIndex, 2);
+    next.lastAction += ` ${next.players[skippedIndex].name} is skipped.`;
+  } else if (card.kind === "skipAll") {
+    next.turnIndex = actorIndex;
+    next.lastAction += ` Everyone else is skipped — play ${next.currentColor} again!`;
+  } else if (isDrawCard(card)) {
+    const targetIndex = nextIndexFrom(next, actorIndex, 1);
+    const targetPlayer = next.players[targetIndex];
+    if (card.kind === "drawPile") {
+      const targetColor = next.currentColor === "wild" ? "red" : next.currentColor;
+      let drawnCount = 0;
+      let matchedColor = false;
+      while (targetPlayer.hand.length <= MERCY_HAND_LIMIT) {
+        const drawn = drawOne(next, targetIndex);
+        if (!drawn) break;
+        drawnCount++;
+        if (drawn.color === targetColor) {
+          matchedColor = true;
+          break;
+        }
+      }
+      const mercyNote = applyMercyIfOverLimit(next, targetIndex);
+      next.turnIndex = nextIndexFrom(next, targetIndex, 1);
+      if (mercyNote) {
+        next.lastAction += ` ${targetPlayer.name} drew ${drawnCount} card${drawnCount === 1 ? "" : "s"} for ${targetColor}. ${mercyNote}`;
+      } else if (drawnCount === 0) {
+        next.lastAction += ` ${targetPlayer.name} could not draw from the empty deck; the turn passes.`;
+      } else {
+        next.lastAction += matchedColor
+          ? ` ${targetPlayer.name} drew ${drawnCount} card${drawnCount === 1 ? "" : "s"} until getting ${targetColor} and lost the turn.`
+          : ` ${targetPlayer.name} drew ${drawnCount} card${drawnCount === 1 ? "" : "s"} and lost the turn.`;
+      }
+      if (actorNow.hand.length === 0) return finishWinner(next, actorNow.id);
+      if (mercyNote) return finalizeAfterEliminations(next, mercyNote);
+    } else {
+      const penalty = penaltyFor(card);
+      const canStackPenalty = next.rules.stacking && penalty > 0 &&
+        (drawKindFamily(card.kind) !== "draw4" || next.rules.stackWild4);
+      if (canStackPenalty) {
+        next.pendingDraw += penalty;
+        next.pendingKind = card.kind;
+        next.turnIndex = targetIndex;
+        next.lastAction += ` Stack another ${displayCard(card)} or draw ${next.pendingDraw}.`;
+      } else {
+        const drawn = drawPenalty(next, targetIndex, penalty);
+        const mercyNote = applyMercyIfOverLimit(next, targetIndex);
+        next.turnIndex = nextIndexFrom(next, targetIndex, 1);
+        next.lastAction += penalty > 0
+          ? ` ${targetPlayer.name} draws ${drawn} and loses the turn.${mercyNote ? ` ${mercyNote}` : ""}`
+          : ` ${targetPlayer.name} loses the turn.`;
+        if (actorNow.hand.length === 0) return finishWinner(next, actorNow.id);
+        if (mercyNote) return finalizeAfterEliminations(next, mercyNote);
+      }
+    }
+  } else {
+    next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+  }
+
+  if (actorNow.hand.length === 0 && !actorNow.eliminated) {
+    if (next.pendingDraw > 0) {
+      next.pendingWinnerId = actorNow.id;
+    } else {
+      return finishWinner(next, actorNow.id);
+    }
+  }
+  return finalizeAfterEliminations(next);
+}
+
+function applyAllDrop(next: GameState, actorIndex: number, card: Card, dropColor: Exclude<Color, "wild">): Card[] {
+  const actor = next.players[actorIndex];
+  const extraDrops = actor.hand.filter((item) => item.id !== card.id && item.color === dropColor);
+  if (extraDrops.length === 0) return [];
+  actor.hand = actor.hand.filter((item) => item.id !== card.id && item.color !== dropColor);
+  if (actor.hand.length === 0) {
+    actor.saidUno = false;
+    next.unoPendingPlayerId = undefined;
+  }
+  return extraDrops;
+}
+
+export function playCard(
+  state: GameState,
+  cardId: string,
+  chosenColor?: Exclude<Color, "wild">,
+  playerId = activePlayer(state)?.id,
+): { state?: GameState; error?: string } {
+  const validation = playerId ? validatePlay(state, playerId, cardId) : { valid: false, error: "No active player." };
+  if (!validation.valid) return { error: validation.error };
+  const actorIndex = state.turnIndex;
+  const player = state.players[actorIndex];
+  const card = player.hand.find((item) => item.id === cardId)!;
+  const calledUnoBeforePlay = player.hand.length === 2 && player.saidUno;
+  if (validation.requiresColor && !chosenColor) {
+    const next = cloneState(state);
+    const missedUnoMessage = enforceUnoCall(next);
+    if (activePlayerCount(next) === 1) {
+      return { state: finalizeAfterEliminations(next, missedUnoMessage) };
+    }
+    next.players[actorIndex].hand = next.players[actorIndex].hand.filter((item) => item.id !== cardId);
+    next.players[actorIndex].saidUno = calledUnoBeforePlay;
+    next.discardPile.push(card);
+    next.playedHistory.push(card);
+    next.pendingColorSelection = { playerId: player.id, cardId };
+    next.drawnCardId = undefined;
+    next.forcedCardId = undefined;
+    next.lastPlayerId = player.id;
+    next.lastAction = `${player.name} played ${displayCard(card)}. Choose a color.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+    if (next.players[actorIndex].hand.length === 1 && !calledUnoBeforePlay) next.unoPendingPlayerId = player.id;
+    return { state: next };
+  }
+  if (validation.requiresColor && !COLORS.includes(chosenColor!)) return { error: "Choose red, blue, green, or yellow." };
+
+  const next = cloneState(state);
+  const missedUnoMessage = enforceUnoCall(next);
+  const resolvedColor = card.color === "wild" ? chosenColor! : card.color;
+  next.players[actorIndex].hand = next.players[actorIndex].hand.filter((item) => item.id !== cardId);
+  next.players[actorIndex].saidUno = calledUnoBeforePlay;
+  const extraDrops = card.kind === "drawAll" ? applyAllDrop(next, actorIndex, card, resolvedColor) : [];
+  next.discardPile.push(...extraDrops, card);
+  next.playedHistory.push(...extraDrops, card);
+  next.currentColor = resolvedColor;
+  next.lastAction = extraDrops.length > 0
+    ? `${player.name} played ${displayCard(card)} and dropped ${extraDrops.length} ${resolvedColor} card${extraDrops.length === 1 ? "" : "s"}.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`
+    : `${player.name} played ${displayCard(card)}.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+  next.drawnCardId = undefined;
+  next.forcedCardId = undefined;
+  next.lastPlayerId = player.id;
+  return { state: resolveCardEffect(next, actorIndex, card) };
+}
+
+/** Completes the mandatory color choice created when a wild is played. */
+export function chooseColor(
+  state: GameState,
+  playerId: string,
+  color: Exclude<Color, "wild">,
+): GameState {
+  const pending = state.pendingColorSelection;
+  if (state.status !== "playing" || !pending || pending.playerId !== playerId || !COLORS.includes(color)) return state;
+  const next = cloneState(state);
+  const actorIndex = next.players.findIndex((player) => player.id === playerId);
+  const card = next.discardPile.find((item) => item.id === pending.cardId);
+  if (actorIndex < 0 || !card) return state;
+  next.pendingColorSelection = undefined;
+  next.currentColor = color;
+  const extraDrops = card.kind === "drawAll" ? applyAllDrop(next, actorIndex, card, color) : [];
+  if (extraDrops.length > 0) {
+    const idx = next.discardPile.findIndex((item) => item.id === card.id);
+    if (idx >= 0) next.discardPile.splice(idx, 0, ...extraDrops);
+    const hIdx = next.playedHistory.findIndex((item) => item.id === card.id);
+    if (hIdx >= 0) next.playedHistory.splice(hIdx, 0, ...extraDrops);
+    next.lastAction = `${next.players[actorIndex].name} chose ${color} and dropped ${extraDrops.length} ${color} card${extraDrops.length === 1 ? "" : "s"}.`;
+  } else {
+    next.lastAction = `${next.players[actorIndex].name} chose ${color}.`;
+  }
+  return resolveCardEffect(next, actorIndex, card);
+}
+
+export function drawCards(state: GameState, count = 1, playerId = activePlayer(state)?.id): GameState {
+  const current = activePlayer(state);
+  if (state.status !== "playing" || !playerId || !current || current.eliminated || playerId !== current.id || state.pendingColorSelection) return state;
+  if (state.pendingDraw <= 0 && (state.forcedCardId || state.drawnCardId)) return state;
+
+  const next = cloneState(state);
+  const currentIdx = next.turnIndex;
+  const player = next.players[currentIdx];
+  const missedUnoMessage = enforceUnoCall(next);
+  player.saidUno = false;
+  if (next.pendingDraw > 0) {
+    const penalty = next.pendingDraw;
+    const drawn = drawPenalty(next, currentIdx, penalty);
+    next.pendingDraw = 0;
+    next.pendingKind = undefined;
+    next.forcedCardId = undefined;
+    next.drawnCardId = undefined;
+    const mercyNote = applyMercyIfOverLimit(next, currentIdx);
+    next.turnIndex = nextIndexFrom(next, currentIdx, 1);
+    next.lastAction = `${player.name} drew ${drawn} penalty cards and lost the turn.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}${mercyNote ? ` ${mercyNote}` : ""}`;
+    if (mercyNote || next.pendingWinnerId) return finalizeAfterEliminations(next, mercyNote);
+    return next;
+  }
+
+  const hand = next.players[currentIdx].hand;
+  let drawn = 0;
+  let lastDrawn: Card | undefined;
+  if (next.rules.drawUntilPlayable) {
+    // The house rule only triggers when the player has no legal card.
+    if (hand.some((card) => canMatchCard(card, next))) return state;
+    do {
+      lastDrawn = drawOne(next, currentIdx);
+      if (lastDrawn) drawn++;
+    } while (lastDrawn && !canMatchCard(lastDrawn, next) && player.hand.length <= MERCY_HAND_LIMIT);
+  } else {
+    const drawCount = Math.max(1, Math.floor(count));
+    for (let i = 0; i < drawCount; i++) {
+      lastDrawn = drawOne(next, currentIdx);
+      if (lastDrawn) drawn++;
+      else break;
+    }
+  }
+
+  const mercyNote = applyMercyIfOverLimit(next, currentIdx);
+  if (mercyNote) {
+    next.drawnCardId = undefined;
+    next.forcedCardId = undefined;
+    next.turnIndex = nextIndexFrom(next, currentIdx, 1);
+    next.lastAction = `${player.name} drew ${drawn === 1 ? "a card" : `${drawn} cards`}. ${mercyNote}${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+    return finalizeAfterEliminations(next, mercyNote);
+  }
+
+  const playable = lastDrawn && canMatchCard(lastDrawn, next);
+  if (playable && lastDrawn) {
+    next.drawnCardId = lastDrawn.id;
+    if (next.rules.forcedPlay || next.rules.drawUntilPlayable) next.forcedCardId = lastDrawn.id;
+  } else {
+    next.drawnCardId = undefined;
+    next.forcedCardId = undefined;
+    next.turnIndex = nextIndexFrom(next, currentIdx, 1);
+  }
+  next.lastAction = drawn === 0
+    ? `${player.name} could not draw; the turn passes.`
+    : `${player.name} drew ${drawn === 1 ? "a card" : `${drawn} cards`}${playable ? " — playable card found." : "."}${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+  return finalizeAfterEliminations(next);
+}
+
+function pickBestAutoColor(hand: Card[], fallback: Color): Exclude<Color, "wild"> {
+  const counts: Record<Exclude<Color, "wild">, number> = { red: 0, blue: 0, green: 0, yellow: 0 };
+  for (const card of hand) {
+    if (card.color !== "wild") counts[card.color]++;
+  }
+  let best: Exclude<Color, "wild"> = fallback === "wild" ? "red" : fallback;
+  let maxCount = -1;
+  for (const color of COLORS) {
+    if (counts[color] > maxCount) {
+      maxCount = counts[color];
+      best = color;
+    }
+  }
+  return best;
+}
+
+/** Auto-plays a legal card on timeout if available; otherwise draws one card and passes. */
+export function timeoutTurn(state: GameState, playerId = activePlayer(state)?.id): GameState {
+  const player = activePlayer(state);
+  if (state.status !== "playing" || !playerId || !player || player.eliminated || player.id !== playerId || state.pendingColorSelection) return state;
+
+  const autoCard =
+    player.hand.find((card) => card.color !== "wild" && canMatchCard(card, state)) ??
+    player.hand.find((card) => canMatchCard(card, state));
+
+  if (autoCard) {
+    const chosenColor = autoCard.color === "wild"
+      ? pickBestAutoColor(player.hand.filter((item) => item.id !== autoCard.id), state.currentColor)
+      : undefined;
+    const result = playCard(state, autoCard.id, chosenColor, playerId);
+    if (result.state) {
+      const actionSuffix = result.state.status === "won"
+        ? ` ${result.state.lastAction}`
+        : "";
+      return {
+        ...result.state,
+        lastAction: `${player.name} ran out of time and auto-played ${displayCard(autoCard)}${chosenColor ? ` (${chosenColor})` : ""}.${actionSuffix}`,
+      };
+    }
+  }
+
+  if (state.pendingDraw > 0) return drawCards(state, 1, playerId);
+
+  const next = cloneState(state);
+  const playerIndex = next.turnIndex;
+  const timedOutPlayer = next.players[playerIndex];
+  const missedUnoMessage = enforceUnoCall(next);
+  const drawn = drawOne(next, playerIndex);
+  timedOutPlayer.saidUno = false;
+  const mercyNote = applyMercyIfOverLimit(next, playerIndex);
+  next.drawnCardId = undefined;
+  next.forcedCardId = undefined;
+  next.turnIndex = nextIndexFrom(next, playerIndex, 1);
+  next.lastAction = mercyNote
+    ? `${timedOutPlayer.name} ran out of time and drew a card. ${mercyNote}`
+    : `${timedOutPlayer.name} ran out of time and drew ${drawn ? "a card" : "no cards"}; the turn passes.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+  if (mercyNote) return finalizeAfterEliminations(next, mercyNote);
+  return finalizeAfterEliminations(next);
+}
+
+export function canEndTurn(state: GameState, playerId: string): boolean {
+  const active = activePlayer(state);
+  return state.status === "playing" && !!active && !active.eliminated && active.id === playerId &&
+    !state.pendingColorSelection && !state.pendingDraw && !!state.drawnCardId &&
+    !state.forcedCardId;
+}
+
+export function endTurn(state: GameState, playerId: string): GameState {
+  if (!canEndTurn(state, playerId)) return state;
+  const next = cloneState(state);
+  const actorIndex = next.turnIndex;
+  const missedUnoMessage = enforceUnoCall(next);
+  next.drawnCardId = undefined;
+  next.forcedCardId = undefined;
+  next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+  next.lastAction = `${next.players[actorIndex].name} ended the turn after drawing.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+  return finalizeAfterEliminations(next);
+}
+
+export function canDeclareUno(state: GameState, playerId: string): boolean {
+  if (state.status !== "playing" || state.pendingColorSelection) return false;
+  const player = state.players.find((item) => item.id === playerId);
+  if (!player || player.eliminated) return false;
+  if (state.unoPendingPlayerId === playerId && player.hand.length === 1) return true;
+  return activePlayer(state)?.id === playerId && player.hand.length === 2 && !player.saidUno;
+}
+
+export function declareUno(state: GameState, playerId = state.unoPendingPlayerId): GameState {
+  if (!playerId || !canDeclareUno(state, playerId)) return state;
+  const players = state.players.map((player) => ({ ...player, hand: [...player.hand] }));
+  const targetIndex = players.findIndex((player) => player.id === playerId);
+  players[targetIndex].saidUno = true;
+  const isPreCall = players[targetIndex].hand.length === 2;
+  return {
+    ...state,
+    players,
+    unoPendingPlayerId: isPreCall ? state.unoPendingPlayerId : undefined,
+    lastAction: isPreCall
+      ? `${players[targetIndex].name} called UNO before playing down to one card!`
+      : `${players[targetIndex].name} called UNO!`,
+  };
+}
+
+export function displayCard(card: Card): string {
+  if (card.kind === "number") return String(card.value);
+  return {
+    skip: "Skip",
+    skipAll: "Skip All",
+    reverse: "Reverse",
+    draw2: "+2",
+    draw4: "+4",
+    draw6: "+6",
+    draw10: "+10",
+    drawAll: "All Drop",
+    drawPile: "Wild Pick",
+    wild: "Wild",
+    wild4: "+4",
+  }[card.kind];
+}
+
+export function roomCode(random = Math.random): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from({ length: 6 }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
+}

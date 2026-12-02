@@ -1,0 +1,64 @@
+import { NextRequest } from "next/server";
+import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
+import { playerGameView, publicGameView } from "../../../../lib/online-game";
+import { DEFAULT_RULES, startGame, type GameState } from "../../../../lib/uno-engine";
+
+export const runtime = "nodejs";
+
+export async function POST(request: NextRequest) {
+  const authorized = await authorizeRequest(request);
+  if (!authorized) return jsonError("Supabase sign-in is missing or expired.", 401);
+  let body: { roomId?: string };
+  try { body = await request.json(); } catch { return jsonError("Invalid request body."); }
+  if (!body.roomId) return jsonError("A room id is required.");
+
+  const { data: room, error: roomError } = await authorized.admin.from("game_rooms")
+    .select("id, host_id, max_players, starting_cards, house_rules, team_mode, status")
+    .eq("id", body.roomId).maybeSingle();
+  if (roomError || !room) return jsonError("Room not found.", 404);
+  if (room.host_id !== authorized.user.id) return jsonError("Only the host can start this game.", 403);
+  if (room.status !== "lobby" && room.status !== "complete") return jsonError("This game is already in progress.", 409);
+
+  const { data: seats, error: seatsError } = await authorized.admin.from("room_players")
+    .select("player_id, joined_at").eq("room_id", room.id).order("joined_at", { ascending: true });
+  if (seatsError || !seats || seats.length < 2) return jsonError("At least two players must join before the host can start.");
+  if (seats.length > room.max_players) return jsonError("This room has more players than its limit.", 409);
+
+  const ids = seats.map((seat) => seat.player_id);
+  const { data: profiles, error: profilesError } = await authorized.admin.from("player_profiles")
+    .select("id, username, avatar").in("id", ids);
+  if (profilesError || !profiles || profiles.length !== ids.length) return jsonError("A player profile is missing.", 409);
+  let players = seats.map((seat) => {
+    const profile = profiles.find((item) => item.id === seat.player_id)!;
+    return { id: profile.id, name: profile.username, avatar: profile.avatar, connected: true };
+  });
+  if (room.team_mode && players.length === 4) {
+    players = [players[0], players[2], players[1], players[3]];
+  }
+
+  let initial: GameState;
+  try {
+    initial = startGame(players, room.starting_cards, { ...DEFAULT_RULES, ...(room.house_rules || {}) });
+  } catch (error) {
+    return jsonError(error instanceof Error ? error.message : "Could not start the game.");
+  }
+  const publicState = publicGameView(initial);
+  const { data: session, error } = await authorized.admin.rpc("start_game_session", {
+    target_room: room.id,
+    initial_state: initial,
+    initial_public_state: publicState,
+    initial_active_player: initial.players[initial.turnIndex].id,
+    initial_direction: initial.direction,
+    initial_color: initial.currentColor,
+    initial_discard_pile: initial.discardPile,
+  });
+  if (error || !session) return jsonError(error?.message || "Could not create the game session.", 500);
+  const createdSession = (Array.isArray(session) ? session[0] : session) as { id: string; version: number; turn_started_at: string };
+
+  return Response.json({
+    sessionId: createdSession.id,
+    version: createdSession.version,
+    turnStartedAt: createdSession.turn_started_at,
+    state: playerGameView(initial, authorized.user.id, room.team_mode),
+  });
+}

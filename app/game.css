@@ -1,0 +1,2149 @@
+/* Self-contained 3D tabletop scene matching the reference play session layout. */
+.uno-game-screen {
+  --draw-pile-x: 30.5%;
+  --draw-pile-y: 23%;
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  min-height: 520px;
+  overflow: hidden;
+  isolation: isolate;
+  color: #fff6df;
+  font-family: Manrope, "Segoe UI", sans-serif;
+  background: #9f2d0d;
+}
+
+.uno-game-screen .room-backdrop,
+.uno-game-screen .wood-table {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.uno-game-screen .room-backdrop {
+  z-index: -2;
+  background: url("/uno-table.svg") center / cover no-repeat;
+}
+
+.uno-game-screen .wood-table {
+  z-index: -1;
+  background: radial-gradient(ellipse at 50% 48%, transparent 48%, rgba(56, 12, 5, 0.24) 100%);
+}
+
+/* HUD: clean floating stopwatch top-left, chunky 3D gold gear top-right */
+.uno-game-screen .uno-hud {
+  position: absolute;
+  z-index: 35;
+  top: clamp(14px, 2.4vh, 26px);
+  left: clamp(20px, 4.8vw, 68px);
+  right: clamp(20px, 4.5vw, 64px);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  pointer-events: none;
+}
+
+.uno-game-screen .round-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 6px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  pointer-events: auto;
+  filter: drop-shadow(0 3px 5px rgba(55, 14, 5, 0.55));
+}
+
+.uno-game-screen .hud-stopwatch-svg {
+  width: clamp(32px, 3vw, 42px);
+  height: clamp(32px, 3vw, 42px);
+  flex: 0 0 auto;
+}
+
+.uno-game-screen .round-clock strong {
+  color: #fff9e8;
+  font: 900 clamp(22px, 2.2vw, 31px) / 1 "DM Mono", "Segoe UI", monospace;
+  letter-spacing: -0.04em;
+  text-shadow: 0 2px 0 rgba(107, 36, 10, 0.85), 0 4px 10px rgba(45, 10, 4, 0.45);
+}
+
+.uno-game-screen .hud-actions {
+  position: relative;
+  pointer-events: auto;
+}
+
+.uno-game-screen .hud-icon {
+  width: clamp(44px, 4vw, 54px);
+  height: clamp(44px, 4vw, 54px);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  filter: drop-shadow(0 4px 6px rgba(52, 14, 6, 0.52));
+  transition: transform 0.18s ease, filter 0.18s ease;
+}
+
+.uno-game-screen .hud-gear-svg {
+  width: 100%;
+  height: 100%;
+}
+
+.uno-game-screen .hud-icon:hover {
+  transform: translateY(-2px) rotate(14deg);
+  filter: drop-shadow(0 6px 10px rgba(52, 14, 6, 0.6)) brightness(1.08);
+}
+
+.uno-game-screen .settings-menu {
+  position: absolute;
+  top: 58px;
+  right: 0;
+  width: 184px;
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid rgba(255, 226, 174, 0.34);
+  border-radius: 14px;
+  background: rgba(82, 26, 16, 0.96);
+  box-shadow: 0 16px 36px rgba(35, 9, 6, 0.48);
+}
+
+.uno-game-screen .settings-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 9px;
+  color: #fff2d6;
+  background: transparent;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.uno-game-screen .settings-menu button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* Main table area */
+.uno-game-screen .uno-table-area {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.uno-game-screen .opponents {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.uno-game-screen .opponent-seat {
+  position: absolute;
+  z-index: 6;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.uno-game-screen .opponent-seat.seat-1 {
+  top: clamp(18px, 4.2vh, 42px);
+  left: 41.5%;
+}
+
+.uno-game-screen .opponent-seat.seat-2 {
+  top: 23.5%;
+  left: 17.5%;
+}
+
+.uno-game-screen .opponent-seat.seat-3 {
+  top: 23.5%;
+  left: 82.5%;
+}
+
+/* Player Pill & Animated Golden Turn Timer Frame */
+.uno-game-screen .game-player-pill {
+  position: absolute;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 128px;
+  pointer-events: auto;
+  filter: drop-shadow(0 6px 10px rgba(46, 12, 5, 0.38));
+}
+
+.uno-game-screen .seat-1 .game-player-pill {
+  top: 0;
+  left: 0;
+  transform: translateX(-50%);
+}
+
+.uno-game-screen .seat-2 .game-player-pill,
+.uno-game-screen .seat-3 .game-player-pill {
+  top: 0;
+  left: 0;
+  transform: translate(-50%, -50%);
+}
+
+.uno-game-screen .game-avatar-shell {
+  position: relative;
+  width: clamp(66px, 6.2vw, 88px);
+  height: clamp(66px, 6.2vw, 88px);
+  display: grid;
+  place-items: center;
+}
+
+.uno-game-screen .game-avatar {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border: 4px solid #fff7e6;
+  border-radius: 18px;
+  background: linear-gradient(155deg, #4b8bd1, #1e4b8a);
+  box-shadow: inset 0 3px 6px rgba(255, 255, 255, 0.25), 0 4px 10px rgba(42, 11, 5, 0.35);
+  font-size: clamp(36px, 3.8vw, 52px);
+  line-height: 1;
+}
+
+.uno-game-screen .seat-1 .game-avatar {
+  background: linear-gradient(155deg, #4d5f78, #223045);
+}
+
+.uno-game-screen .seat-2 .game-avatar {
+  background: linear-gradient(155deg, #ffe270, #ee9e1c);
+}
+
+.uno-game-screen .seat-3 .game-avatar {
+  background: linear-gradient(155deg, #4fe57f, #0aa447);
+}
+
+.uno-game-screen .self-pill .game-avatar {
+  background: linear-gradient(155deg, #5cc6f0, #1f69c4);
+}
+
+.uno-game-screen .turn-timer-wrap {
+  position: absolute;
+  z-index: 1;
+  inset: -9px;
+  pointer-events: none;
+  filter: drop-shadow(0 0 11px rgba(255, 224, 58, 0.85));
+}
+
+.uno-game-screen .turn-timer-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.uno-game-screen .turn-timer-track {
+  fill: none;
+  stroke: rgba(255, 224, 72, 0.26);
+  stroke-width: 7;
+}
+
+.uno-game-screen .turn-timer-progress {
+  fill: none;
+  stroke: url(#turn-gold-grad);
+  stroke-width: 8;
+  stroke-linecap: round;
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 0;
+  animation: turn-ring-countdown linear forwards;
+}
+
+@keyframes turn-ring-countdown {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: 100; }
+}
+
+.uno-game-screen .turn-sparkle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fff9b0;
+  box-shadow: 0 0 10px 3px rgba(255, 226, 70, 0.9);
+  animation: sparkle-pulse 1.1s ease-in-out infinite alternate;
+}
+
+.uno-game-screen .turn-sparkle.s1 {
+  top: 2px;
+  right: 2px;
+}
+
+.uno-game-screen .turn-sparkle.s2 {
+  bottom: 4px;
+  left: 3px;
+  animation-delay: 0.45s;
+}
+
+@keyframes sparkle-pulse {
+  from { transform: scale(0.7); opacity: 0.6; }
+  to { transform: scale(1.25); opacity: 1; }
+}
+
+.uno-game-screen .game-player-pill.active .game-avatar {
+  border-color: #fff69e;
+  box-shadow: 0 0 0 2px rgba(255, 228, 72, 0.65), 0 0 18px rgba(255, 219, 64, 0.6);
+}
+
+.uno-game-screen .game-player-copy {
+  position: relative;
+  z-index: 3;
+  margin-top: -10px;
+  min-width: 104px;
+  max-width: 132px;
+  padding: 4px 12px 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1.5px solid rgba(255, 240, 200, 0.45);
+  border-radius: 999px;
+  color: #fffdf5;
+  background: linear-gradient(100deg, #df4514, #f58d22);
+  box-shadow: 0 3px 7px rgba(45, 11, 5, 0.36);
+  text-align: center;
+}
+
+.uno-game-screen .seat-2 .game-player-copy,
+.uno-game-screen .seat-3 .game-player-copy {
+  background: linear-gradient(100deg, #0674b4, #14a2de);
+}
+
+.uno-game-screen .game-player-copy strong {
+  max-width: 108px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 900;
+  line-height: 1.15;
+  text-shadow: 0 1px 2px rgba(34, 8, 4, 0.65);
+}
+
+.uno-game-screen .game-player-pill .gold {
+  color: #ffe477;
+  flex: 0 0 auto;
+}
+
+.uno-game-screen .game-player-pill .offline-dot {
+  position: absolute;
+  z-index: 4;
+  top: 5px;
+  right: 5px;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  background: #ff4958;
+}
+
+.uno-game-screen .uno-shout-badge {
+  position: absolute;
+  z-index: 5;
+  top: -10px;
+  right: -12px;
+  padding: 3px 7px;
+  border: 2px solid #ffe44a;
+  border-radius: 999px;
+  background: #e51d2e;
+  color: #ffe855;
+  font: italic 900 10px / 1 "Arial Black", Arial, sans-serif;
+  transform: rotate(12deg);
+  box-shadow: 0 3px 8px rgba(42, 8, 5, 0.45);
+}
+
+/* Opponent & Partner 3D Card Fan Arrangements */
+.uno-game-screen .opponent-cards,
+.uno-game-screen.team-mode .opponent-seat.seat-1 .opponent-cards {
+  position: absolute;
+  z-index: 3;
+  opacity: 1;
+  display: block;
+  pointer-events: none;
+  transition: filter 0.25s ease;
+}
+
+.uno-game-screen .opponent-cards.turn-glow {
+  filter: drop-shadow(0 0 13px rgba(255, 224, 70, 0.85)) drop-shadow(0 0 26px rgba(255, 196, 36, 0.55));
+}
+
+.uno-game-screen .opponent-cards-plane {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+}
+
+/* Seat 1 (Top): cards cleanly to the RIGHT of avatar in subtle perspective */
+.uno-game-screen .seat-1 .opponent-cards {
+  left: clamp(138px, 13.5vw, 196px);
+  top: clamp(46px, 6vh, 58px);
+  width: 240px;
+  height: 118px;
+  transform: translate(-50%, -50%);
+  perspective: 760px;
+}
+
+.uno-game-screen .seat-1 .opponent-cards-plane {
+  transform: rotateX(24deg);
+}
+
+/* Seat 2 (Left): continuous curved 3D card fan hugging left table edge */
+.uno-game-screen .seat-2 .opponent-cards {
+  left: clamp(32px, 3.8vw, 58px);
+  top: clamp(146px, 27vh, 228px);
+  width: 280px;
+  height: 220px;
+  transform: translate(-50%, -50%);
+  perspective: 680px;
+}
+
+.uno-game-screen .seat-2 .opponent-cards-plane {
+  transform: rotateX(46deg) rotateZ(-58deg) rotateX(-64deg);
+}
+
+/* Seat 3 (Right): mirrored continuous curved 3D card fan hugging right table edge */
+.uno-game-screen .seat-3 .opponent-cards {
+  left: calc(-1 * clamp(32px, 3.8vw, 58px));
+  top: clamp(146px, 27vh, 228px);
+  width: 280px;
+  height: 220px;
+  transform: translate(-50%, -50%);
+  perspective: 680px;
+}
+
+.uno-game-screen .seat-3 .opponent-cards-plane {
+  transform: rotateX(46deg) rotateZ(58deg) rotateX(-64deg);
+}
+
+.uno-game-screen .opponent-cards .uno-card-back,
+.uno-game-screen .opponent-cards .opponent-face-card {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%) translate(var(--fan-x, 0px), var(--fan-y, 0px)) rotate(var(--fan-angle, 0deg));
+  transform-origin: 50% 92%;
+  transition: transform 0.28s ease;
+}
+
+.uno-game-screen .uno-card-back {
+  width: clamp(66px, 6.4vw, 94px);
+  height: auto;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border: 3.5px solid #ffffff;
+  border-radius: 11px;
+  background: #090b10;
+  box-shadow: 2px 5px 10px rgba(48, 13, 6, 0.38);
+}
+
+.uno-game-screen .seat-1 .uno-card-back,
+.uno-game-screen .seat-1 .opponent-face-card .uno-card {
+  width: clamp(52px, 4.6vw, 68px);
+  border-width: 3px;
+  border-radius: 9px;
+}
+
+.uno-game-screen .seat-1 .opponent-face-card .uno-card .card-symbol {
+  font-size: clamp(24px, 2.2vw, 34px);
+}
+
+.uno-game-screen .seat-1 .opponent-face-card .uno-card .card-corner {
+  top: 3px;
+  left: 4px;
+  font-size: 9px;
+}
+
+.uno-game-screen .seat-1 .opponent-face-card .uno-card .card-corner.bottom {
+  top: auto;
+  left: auto;
+  right: 4px;
+  bottom: 3px;
+}
+
+.uno-game-screen .uno-back-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+/* 3D Stacked Draw Pile (Upper-Left) */
+.uno-game-screen .uno-draw-station {
+  position: absolute;
+  z-index: 8;
+  left: var(--draw-pile-x);
+  top: var(--draw-pile-y);
+  width: 130px;
+  height: 160px;
+  display: grid;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  perspective: 680px;
+}
+
+.uno-game-screen .draw-penalty-hint {
+  position: absolute;
+  z-index: 10;
+  top: -12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border: 2px solid #fff29a;
+  border-radius: 999px;
+  background: #df1b2e;
+  color: #fff6cf;
+  font: 900 11px / 1 Manrope, sans-serif;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(45, 10, 5, 0.45);
+  animation: draw-hint-bob 0.8s ease-in-out infinite alternate;
+}
+
+@keyframes draw-hint-bob {
+  from { transform: translateX(-50%) translateY(0); }
+  to { transform: translateX(-50%) translateY(-4px); }
+}
+
+.uno-game-screen .uno-draw-pile {
+  position: relative;
+  width: clamp(78px, 7.1vw, 102px);
+  height: auto;
+  aspect-ratio: 2 / 3;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  transform-style: preserve-3d;
+  transform: rotateX(34deg) rotateZ(-36deg);
+  transition: transform 0.2s ease, filter 0.2s ease;
+  cursor: pointer;
+}
+
+.uno-game-screen .uno-draw-pile .deck-thickness {
+  position: absolute;
+  inset: 0;
+  border-radius: 12px;
+  background: #e5e2dc;
+  border: 2px solid #cfc9be;
+  transform: translate(-7px, 12px);
+  box-shadow:
+    -2px 3px 0 #dedad2,
+    -4px 6px 0 #d5d0c7,
+    -6px 9px 0 #cbc5ba,
+    -8px 12px 0 #c0b9ad,
+    -10px 15px 0 #b3ab9e,
+    -13px 20px 22px rgba(44, 11, 5, 0.48);
+}
+
+.uno-game-screen .uno-draw-pile .deck-top-face {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border: 4px solid #ffffff;
+  border-radius: 12px;
+  background: #090b10;
+  box-shadow: -2px 3px 0 #dcd7ce, 0 4px 10px rgba(40, 10, 5, 0.25);
+}
+
+.uno-game-screen .uno-draw-pile:hover:not(:disabled) {
+  transform: rotateX(32deg) rotateZ(-34deg) translateY(-4px);
+  filter: brightness(1.08);
+}
+
+.uno-game-screen .uno-draw-pile.ready .deck-top-face {
+  box-shadow:
+    0 0 0 3px rgba(255, 228, 78, 0.88),
+    0 0 22px rgba(255, 215, 58, 0.72),
+    -2px 3px 0 #dcd7ce;
+}
+
+.uno-game-screen .uno-draw-pile:disabled {
+  cursor: default;
+}
+
+/* Center Discard Zone & Tapered Orbiting Arrows */
+.uno-game-screen .uno-discard-zone {
+  position: absolute;
+  z-index: 7;
+  left: 50%;
+  top: 49.5%;
+  width: clamp(270px, 28vw, 400px);
+  height: clamp(240px, 26vw, 350px);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.uno-game-screen .direction-orbit-position {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: clamp(245px, 25.5vw, 370px);
+  height: clamp(245px, 25.5vw, 370px);
+  transform: translate(-50%, -50%) perspective(740px) rotateX(24deg) scaleX(1.09);
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.uno-game-screen .direction-orbit-position.reversing {
+  transform: translate(-50%, -50%) perspective(740px) rotateX(24deg) scaleX(1.18) scaleY(1.09);
+}
+
+.uno-game-screen .direction-orbit {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  transform-box: border-box;
+  transform-origin: 50% 50%;
+  --orbit-tail: #ff9c14;
+  --orbit-mid: #ffd026;
+  --orbit-head: #ffea61;
+  filter: drop-shadow(0 0 12px rgba(255, 212, 48, 0.55));
+  transition: filter 0.35s ease;
+}
+
+.uno-game-screen .direction-orbit.color-red {
+  --orbit-tail: #c91427;
+  --orbit-mid: #f72e43;
+  --orbit-head: #ff7e88;
+  filter: drop-shadow(0 0 12px rgba(247, 46, 67, 0.58));
+}
+
+.uno-game-screen .direction-orbit.color-blue {
+  --orbit-tail: #0c58b8;
+  --orbit-mid: #2788f5;
+  --orbit-head: #7cc4ff;
+  filter: drop-shadow(0 0 12px rgba(39, 136, 245, 0.58));
+}
+
+.uno-game-screen .direction-orbit.color-green {
+  --orbit-tail: #0f8a39;
+  --orbit-mid: #26c459;
+  --orbit-head: #7ef59f;
+  filter: drop-shadow(0 0 12px rgba(38, 196, 89, 0.55));
+}
+
+.uno-game-screen .direction-orbit.color-yellow {
+  --orbit-tail: #f0950c;
+  --orbit-mid: #ffd022;
+  --orbit-head: #fff07a;
+  filter: drop-shadow(0 0 14px rgba(255, 218, 56, 0.65));
+}
+
+.uno-game-screen .orbit-star {
+  fill: #fffce0;
+  opacity: 0.85;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: orbit-star-twinkle 1.4s ease-in-out infinite alternate;
+}
+
+.uno-game-screen .orbit-star.star-2 { animation-delay: 0.35s; }
+.uno-game-screen .orbit-star.star-3 { animation-delay: 0.7s; }
+.uno-game-screen .orbit-star.star-4 { animation-delay: 1.05s; }
+
+@keyframes orbit-star-twinkle {
+  from { opacity: 0.25; transform: scale(0.65); }
+  to { opacity: 1; transform: scale(1.25); }
+}
+
+.uno-game-screen .discard-wrap {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  top: 50%;
+  width: clamp(68px, 6.4vw, 90px);
+  height: auto;
+  aspect-ratio: 2 / 3;
+  transform: translate(-50%, -50%) perspective(740px) rotateX(18deg);
+}
+
+.uno-game-screen .discard-stack {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.uno-game-screen .discard-history-card {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  top: 50%;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 2 / 3;
+  filter: drop-shadow(0 8px 12px rgba(56, 15, 7, 0.34));
+}
+
+.uno-game-screen .discard-history-card:not(.latest) {
+  filter: brightness(0.92) drop-shadow(0 5px 7px rgba(56, 15, 7, 0.24));
+}
+
+.uno-game-screen .discard-history-card.latest {
+  z-index: 5;
+}
+
+.uno-game-screen .discard-history-card .uno-card {
+  width: 100%;
+  height: 100%;
+}
+
+/* UNO Cards (explicitly scoped to beat any globals.css wild/draw rules) */
+.uno-game-screen .uno-card {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: clamp(68px, 7vw, 98px);
+  height: auto;
+  aspect-ratio: 2 / 3;
+  padding: 0;
+  overflow: hidden;
+  border: 5px solid #ffffff;
+  border-radius: 13px;
+  color: #ffffff;
+  background: #0d0f14;
+  box-shadow: 0 8px 16px rgba(48, 12, 6, 0.36);
+  isolation: isolate;
+  transition: box-shadow 0.18s ease, filter 0.18s ease;
+}
+
+.uno-game-screen .uno-card.red {
+  color: #ffffff;
+  background: linear-gradient(145deg, #ff3849 0%, #e1162c 58%, #ac0b20 100%);
+}
+
+.uno-game-screen .uno-card.blue {
+  color: #ffffff;
+  background: linear-gradient(145deg, #4798fc 0%, #156ad1 58%, #0949a1 100%);
+}
+
+.uno-game-screen .uno-card.green {
+  color: #ffffff;
+  background: linear-gradient(145deg, #3fd467 0%, #169845 58%, #076e34 100%);
+}
+
+.uno-game-screen .uno-card.yellow {
+  color: #201c16;
+  background: linear-gradient(145deg, #ffe761 0%, #ffca1e 58%, #e49e04 100%);
+}
+
+.uno-game-screen .uno-card.wild {
+  color: #ffffff;
+  background: linear-gradient(155deg, #272b3b 0%, #10131c 56%, #05070b 100%) !important;
+  box-shadow: 0 8px 16px rgba(48, 12, 6, 0.36), inset 0 2px 6px rgba(255, 255, 255, 0.14);
+}
+
+.uno-game-screen .uno-card.kind-draw6::before {
+  border-color: rgba(235, 226, 255, 0.92);
+  box-shadow: 0 0 12px rgba(180, 92, 255, 0.36);
+}
+
+.uno-game-screen .uno-card.kind-draw10 {
+  background: linear-gradient(155deg, #2c1e26 0%, #130f18 55%, #060509 100%) !important;
+}
+
+.uno-game-screen .uno-card.kind-draw10::before {
+  border-color: rgba(255, 224, 126, 0.94);
+  box-shadow: 0 0 14px rgba(255, 198, 48, 0.44);
+}
+
+.uno-game-screen .uno-card::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 12% 8%;
+  border: 2.5px solid rgba(255, 255, 255, 0.84);
+  border-radius: 50%;
+  transform: rotate(-25deg);
+  pointer-events: none;
+}
+
+.uno-game-screen .uno-card.wild::after {
+  content: none !important;
+}
+
+.uno-game-screen .uno-card .card-corner {
+  position: absolute;
+  z-index: 4;
+  top: 5px;
+  left: 6px;
+  max-width: 52%;
+  white-space: nowrap;
+  color: inherit;
+  font: 900 clamp(9px, 0.92vw, 13px) / 1 "Arial Black", Arial, sans-serif;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.uno-game-screen .uno-card .card-corner.bottom {
+  top: auto;
+  left: auto;
+  right: 6px;
+  bottom: 5px;
+  transform: rotate(180deg);
+}
+
+.uno-game-screen .uno-card .card-corner.corner-wide {
+  font-size: clamp(8.5px, 0.84vw, 11.5px);
+  letter-spacing: -0.09em;
+}
+
+.uno-game-screen .uno-card.yellow .card-corner {
+  color: #1f1b15;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.uno-game-screen .uno-card .card-corner.corner-wild {
+  width: clamp(13px, 1.3vw, 18px);
+  height: clamp(13px, 1.3vw, 18px);
+  display: grid;
+  place-items: center;
+}
+
+.uno-game-screen .uno-card .card-corner.corner-icon {
+  width: clamp(15px, 1.55vw, 22px);
+  height: clamp(14px, 1.45vw, 20px);
+  display: grid;
+  place-items: center;
+}
+
+.uno-game-screen .uno-card .card-corner.corner-all-drop {
+  width: clamp(18px, 1.85vw, 26px);
+  height: clamp(15px, 1.55vw, 22px);
+}
+
+.uno-game-screen .uno-card .corner-icon-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
+}
+
+.uno-game-screen .uno-card .corner-wild-svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-20deg) scale(1, 1.25);
+}
+
+.uno-game-screen .uno-card .card-all-drop-svg {
+  position: relative;
+  z-index: 3;
+  width: 90%;
+  height: 90%;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.28));
+}
+
+.uno-game-screen .uno-card .card-skip-all-svg {
+  width: 66%;
+}
+
+.uno-game-screen .uno-card .card-symbol {
+  position: relative;
+  z-index: 3;
+  color: inherit;
+  font: 900 clamp(34px, 4.1vw, 56px) / 0.95 "Arial Black", Arial, sans-serif;
+  text-shadow: 0 2px 0 rgba(0, 0, 0, 0.28), 0 4px 8px rgba(0, 0, 0, 0.22);
+}
+
+.uno-game-screen .uno-card .card-symbol.underlined {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-thickness: 3px;
+}
+
+.uno-game-screen .uno-card.yellow .card-symbol {
+  color: #1f1b15;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.uno-game-screen .uno-card .card-action-svg {
+  position: relative;
+  z-index: 3;
+  width: 58%;
+  height: auto;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.26));
+}
+
+.uno-game-screen .uno-card .wild-oval-wrap {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: 50%;
+  width: 64%;
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%) rotate(-24deg) scale(0.92, 1.18);
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
+}
+
+.uno-game-screen .uno-card .card-wild-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.uno-game-screen .uno-card .card-wild-power-svg,
+.uno-game-screen .uno-card .card-colored-draw-svg {
+  position: relative;
+  z-index: 3;
+  width: 92%;
+  height: 92%;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.34));
+}
+
+.uno-game-screen .uno-card.playable {
+  box-shadow: 0 0 0 3px #ffe95c, 0 0 18px rgba(255, 225, 74, 0.72), 0 8px 16px rgba(48, 12, 6, 0.36);
+}
+
+.uno-game-screen .hand.my-turn-hand .uno-card:not(.playable) {
+  filter: saturate(0.84) brightness(0.92);
+}
+
+.uno-game-screen .hand .uno-card.playable:hover {
+  filter: saturate(1.1) brightness(1.06);
+}
+
+.uno-game-screen .uno-card.small {
+  width: clamp(72px, 7.3vw, 102px);
+}
+
+.uno-game-screen .discard-history-card .uno-card.small {
+  width: 100%;
+}
+
+/* Bottom Local Player Zone (reset any globals.css .self-badge leaks) */
+.uno-game-screen .player-zone {
+  position: absolute;
+  z-index: 12;
+  inset: auto 0 0;
+  height: clamp(210px, 31vh, 275px);
+  pointer-events: none;
+}
+
+.uno-game-screen .player-hand-row {
+  position: absolute;
+  left: clamp(130px, 16vw, 275px);
+  right: clamp(145px, 18.5vw, 305px);
+  bottom: -6px;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  align-items: end;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.uno-game-screen .self-badge {
+  position: relative !important;
+  left: auto !important;
+  right: auto !important;
+  top: auto !important;
+  bottom: clamp(16px, 3.6vh, 32px) !important;
+  z-index: 15;
+  width: 118px !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  display: flex;
+  justify-content: center;
+  pointer-events: auto;
+  filter: none !important;
+}
+
+.uno-game-screen .self-pill {
+  position: relative;
+  left: auto;
+  top: auto;
+  transform: none;
+}
+
+.uno-game-screen .player-hand-row .hand {
+  min-width: 0;
+  min-height: 156px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 0;
+  padding: 0 8px 4px;
+  overflow: visible;
+  pointer-events: auto;
+  perspective: 1100px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.uno-game-screen .player-hand-row .hand::-webkit-scrollbar {
+  display: none;
+}
+
+.uno-game-screen .player-hand-row .hand > div {
+  flex: 0 0 auto;
+  margin-left: var(--hand-overlap, clamp(-26px, -1.8vw, -16px));
+  transform-origin: 50% 100%;
+  transition: z-index 0.15s ease;
+}
+
+.uno-game-screen .player-hand-row .hand > div:first-child {
+  margin-left: 0;
+}
+
+.uno-game-screen .player-hand-row .hand > div:hover {
+  z-index: 40 !important;
+}
+
+.uno-game-screen .player-hand-row.crowded .hand > div {
+  flex: 0 0 clamp(54px, 5.5vw, 80px);
+}
+
+.uno-game-screen .player-hand-row.crowded .uno-card {
+  width: 100%;
+  border-width: 4px;
+}
+
+.uno-game-screen .player-hand-row.crowded .card-symbol {
+  font-size: clamp(26px, 3vw, 38px);
+}
+
+.uno-game-screen .player-hand-row.crowded .card-corner {
+  top: 4px;
+  left: 5px;
+  font-size: 8px;
+}
+
+.uno-game-screen .player-hand-row.crowded .card-corner.bottom {
+  top: auto;
+  left: auto;
+  right: 5px;
+  bottom: 4px;
+}
+
+/* Bottom-Left Smiley Chat Button */
+.uno-game-screen .game-chat-area {
+  position: absolute;
+  z-index: 20;
+  left: clamp(18px, 10.2vw, 155px);
+  bottom: clamp(56px, 12.5vh, 115px);
+  display: grid;
+  justify-items: center;
+  pointer-events: auto;
+}
+
+.uno-game-screen .game-chat-button {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  filter: drop-shadow(0 4px 6px rgba(48, 12, 5, 0.45));
+  transition: transform 0.16s ease;
+}
+
+.uno-game-screen .game-chat-button:hover {
+  transform: scale(1.06);
+}
+
+.uno-game-screen .hud-chat-svg {
+  width: clamp(36px, 3.4vw, 46px);
+  height: clamp(36px, 3.4vw, 46px);
+}
+
+.uno-game-screen .game-chat-button span {
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  text-shadow: 0 2px 3px rgba(56, 12, 6, 0.75);
+}
+
+.uno-game-screen .quick-chat-menu {
+  position: absolute;
+  bottom: 68px;
+  left: 0;
+  width: 148px;
+  display: grid;
+  gap: 4px;
+  padding: 7px;
+  border: 1px solid rgba(255, 227, 179, 0.3);
+  border-radius: 12px;
+  background: rgba(82, 29, 19, 0.96);
+  box-shadow: 0 12px 26px rgba(39, 9, 6, 0.42);
+}
+
+.uno-game-screen .quick-chat-menu button {
+  padding: 7px 9px;
+  border-radius: 7px;
+  color: #fff4dc;
+  background: transparent;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.uno-game-screen .quick-chat-menu button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* Sculpted 3D Arcade CALL UNO Button on Pedestal */
+.uno-game-screen .uno-call-button {
+  position: absolute;
+  z-index: 19;
+  right: clamp(18px, 8.8vw, 128px);
+  bottom: clamp(16px, 4.2vh, 40px);
+  width: clamp(98px, 9.5vw, 132px);
+  height: clamp(94px, 9.1vw, 128px);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), filter 0.18s ease;
+}
+
+.uno-game-screen .uno-call-svg {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.uno-game-screen .uno-call-svg-cap {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.uno-game-screen .uno-call-halo {
+  position: absolute;
+  z-index: 1;
+  inset: -14%;
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 225, 76, 0.72) 28%, rgba(255, 166, 32, 0.3) 56%, transparent 72%);
+  transition: opacity 0.22s ease;
+}
+
+.uno-game-screen .uno-call-button:hover:not(:disabled) {
+  transform: translateY(-3px) scale(1.045);
+  filter: brightness(1.06);
+}
+
+.uno-game-screen .uno-call-button:hover:not(:disabled) .uno-call-svg-cap {
+  transform: translateY(-2px);
+}
+
+.uno-game-screen .uno-call-button:active:not(:disabled) .uno-call-svg-cap {
+  transform: translateY(6px);
+}
+
+.uno-game-screen .uno-call-button:disabled {
+  cursor: default;
+}
+
+.uno-game-screen .uno-call-button.call-ready .uno-call-halo {
+  opacity: 1;
+  animation: uno-call-halo-pulse 1s ease-in-out infinite alternate;
+}
+
+.uno-game-screen .uno-call-button.call-ready .uno-call-svg {
+  animation: uno-call-pulse 0.85s ease-in-out infinite alternate;
+}
+
+@keyframes uno-call-halo-pulse {
+  from { transform: scale(0.94); opacity: 0.72; }
+  to { transform: scale(1.12); opacity: 1; }
+}
+
+@keyframes uno-call-pulse {
+  from { transform: scale(1); filter: drop-shadow(0 0 8px rgba(255, 220, 68, 0.4)); }
+  to { transform: scale(1.055); filter: drop-shadow(0 0 18px rgba(255, 230, 88, 0.92)); }
+}
+
+.uno-game-screen .end-turn-button {
+  position: absolute;
+  z-index: 20;
+  right: clamp(20px, 9.2vw, 132px);
+  bottom: clamp(134px, 21vh, 185px);
+  min-width: 112px;
+  height: 36px;
+  padding: 0 14px;
+  border: 2px solid #fff0a8;
+  border-radius: 999px;
+  color: #4f1f0c;
+  background: linear-gradient(135deg, #ffe264, #f59b25);
+  font: 900 11px / 1 Manrope, sans-serif;
+  box-shadow: 0 6px 16px rgba(45, 10, 5, 0.42);
+}
+
+/* Table Slam Shake (end-of-game win impact only) */
+.uno-game-screen.table-slam-shake .uno-table-area,
+.uno-game-screen.table-slam-shake .room-backdrop {
+  animation: uno-slam-shake 0.56s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes uno-slam-shake {
+  0% { transform: translate(0, 0) rotate(0deg) scale(1); }
+  12% { transform: translate(-8px, 9px) rotate(-0.85deg) scale(1.012); }
+  26% { transform: translate(9px, -7px) rotate(0.75deg) scale(1.008); }
+  42% { transform: translate(-6px, 5px) rotate(-0.5deg); }
+  58% { transform: translate(5px, -4px) rotate(0.35deg); }
+  76% { transform: translate(-2px, 2px) rotate(-0.15deg); }
+  100% { transform: translate(0, 0) rotate(0deg) scale(1); }
+}
+
+/* Flights & Action Effects */
+.uno-game-screen .uno-card-flight,
+.uno-game-screen .draw-flight-layer,
+.uno-game-screen .game-action-effects {
+  position: absolute;
+  inset: 0;
+  z-index: 28;
+  pointer-events: none;
+}
+
+.uno-game-screen .uno-card-flight {
+  width: max-content;
+  height: max-content;
+}
+
+.uno-game-screen .uno-card-flight.play-flight {
+  filter: drop-shadow(0 12px 20px rgba(42, 10, 4, 0.48));
+}
+
+.uno-game-screen .uno-card-flight.win-flight {
+  z-index: 42;
+  filter:
+    drop-shadow(0 0 18px rgba(255, 224, 70, 0.96))
+    drop-shadow(0 0 38px rgba(255, 168, 28, 0.78))
+    drop-shadow(0 16px 24px rgba(45, 10, 4, 0.55));
+}
+
+.uno-game-screen .discard-land-ripple {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  top: 50%;
+  width: clamp(92px, 8.8vw, 126px);
+  height: clamp(92px, 8.8vw, 126px);
+  margin-left: calc(-0.5 * clamp(92px, 8.8vw, 126px));
+  margin-top: calc(-0.5 * clamp(92px, 8.8vw, 126px));
+  border-radius: 50%;
+  border: 4px solid rgba(255, 238, 130, 0.9);
+  box-shadow: 0 0 18px rgba(255, 224, 78, 0.65);
+  pointer-events: none;
+}
+
+.uno-game-screen .discard-land-ripple.color-red { border-color: rgba(255, 86, 102, 0.9); box-shadow: 0 0 18px rgba(255, 70, 86, 0.6); }
+.uno-game-screen .discard-land-ripple.color-blue { border-color: rgba(82, 168, 255, 0.9); box-shadow: 0 0 18px rgba(56, 148, 255, 0.6); }
+.uno-game-screen .discard-land-ripple.color-green { border-color: rgba(74, 228, 126, 0.9); box-shadow: 0 0 18px rgba(52, 214, 104, 0.6); }
+.uno-game-screen .discard-land-ripple.color-yellow { border-color: rgba(255, 224, 68, 0.95); box-shadow: 0 0 20px rgba(255, 214, 52, 0.7); }
+.uno-game-screen .discard-land-ripple.win-ripple { border-width: 6px; border-color: #ffe85c; box-shadow: 0 0 32px rgba(255, 228, 78, 0.95); }
+
+.uno-game-screen .discard-wrap.win-landed .discard-history-card.latest {
+  filter: drop-shadow(0 0 18px rgba(255, 228, 72, 0.95)) drop-shadow(0 10px 18px rgba(56, 15, 7, 0.45));
+}
+
+/* Center Victory Impact Burst */
+.uno-game-screen .win-impact-burst {
+  position: absolute;
+  z-index: 36;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.uno-game-screen .win-sunburst-rays {
+  position: absolute;
+  left: -170px;
+  top: -170px;
+  width: 340px;
+  height: 340px;
+  border-radius: 50%;
+  background: repeating-conic-gradient(
+    from 0deg,
+    rgba(255, 232, 92, 0.34) 0deg 12deg,
+    transparent 12deg 28deg
+  );
+  -webkit-mask-image: radial-gradient(circle, rgba(0, 0, 0, 0.9) 18%, transparent 72%);
+  mask-image: radial-gradient(circle, rgba(0, 0, 0, 0.9) 18%, transparent 72%);
+  animation: win-rays-spin 3.2s linear infinite;
+}
+
+@keyframes win-rays-spin {
+  from { transform: rotate(0deg) scale(0.95); }
+  to { transform: rotate(360deg) scale(1.05); }
+}
+
+.uno-game-screen .win-shockwave {
+  position: absolute;
+  left: -72px;
+  top: -72px;
+  width: 144px;
+  height: 144px;
+  border-radius: 50%;
+  border: 5px solid #ffe75e;
+  box-shadow: 0 0 26px rgba(255, 224, 68, 0.92), inset 0 0 18px rgba(255, 238, 140, 0.55);
+}
+
+.uno-game-screen .win-shockwave.ring-inner {
+  border-width: 4px;
+  border-color: #ffffff;
+}
+
+.uno-game-screen .win-burst-particle {
+  position: absolute;
+  left: 0;
+  top: 0;
+  margin-left: -5px;
+  margin-top: -5px;
+  border-radius: 3px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+}
+
+.uno-game-screen .win-slam-banner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  margin-left: -118px;
+  width: 236px;
+  padding: 9px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 3px solid #fff7bc;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ffdf45 0%, #ff9914 60%, #e85012 100%);
+  color: #3e1505;
+  font: 900 18px / 1 "Arial Black", Impact, sans-serif;
+  letter-spacing: 0.04em;
+  box-shadow: 0 10px 26px rgba(42, 8, 2, 0.55), 0 0 24px rgba(255, 224, 64, 0.85);
+  white-space: nowrap;
+}
+
+.uno-game-screen .opponent-seat.seat-winner .game-avatar-shell {
+  transform: scale(1.08);
+  transition: transform 0.3s ease;
+}
+
+.uno-game-screen .draw-flight-layer {
+  z-index: 26;
+}
+
+.uno-game-screen .draw-flight-layer .uno-card-flight {
+  position: absolute;
+}
+
+.uno-game-screen .draw-flight-layer .uno-card-back {
+  width: clamp(46px, 4.6vw, 68px);
+}
+
+.uno-game-screen .game-action-effects {
+  z-index: 25;
+}
+
+.uno-game-screen .skip-effect {
+  position: absolute;
+  width: 92px;
+  display: grid;
+  justify-items: center;
+  gap: 3px;
+  padding: 8px 6px;
+  transform: translateX(-50%);
+  border: 2px solid rgba(255, 255, 255, 0.78);
+  border-radius: 14px;
+  color: #fff;
+  background: rgba(45, 14, 10, 0.9);
+  box-shadow: 0 8px 18px rgba(34, 9, 6, 0.45);
+}
+
+.uno-game-screen .skip-effect.draw-pop .draw-pop-num {
+  font: 900 26px / 1 "Arial Black", sans-serif;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+
+.uno-game-screen .skip-effect.red { --skip-color: #ff4656; }
+.uno-game-screen .skip-effect.blue { --skip-color: #3188f2; }
+.uno-game-screen .skip-effect.green { --skip-color: #2fc85f; }
+.uno-game-screen .skip-effect.yellow { --skip-color: #ffd038; }
+.uno-game-screen .skip-symbol { color: var(--skip-color, #fff); font-size: 27px; line-height: 1; }
+.uno-game-screen .skip-effect small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #fff1d4; font-size: 10px; font-weight: 800; }
+.uno-game-screen .skip-effect b { color: var(--skip-color, #fff); font: 800 8px "DM Mono", monospace; }
+.uno-game-screen .skip-effect.seat-1 { top: 18%; left: 41.5%; }
+.uno-game-screen .skip-effect.seat-2 { top: 38%; left: 19%; }
+.uno-game-screen .skip-effect.seat-3 { top: 38%; left: 81%; }
+.uno-game-screen .skip-effect.seat-self { bottom: 26%; left: 20%; }
+
+.uno-game-screen .reverse-effect {
+  position: absolute;
+  left: 50%;
+  top: 29%;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  transform: translateX(-50%);
+  color: #ffe56b;
+  text-shadow: 0 3px 8px rgba(50, 12, 7, 0.75);
+}
+
+.uno-game-screen .reverse-effect > span {
+  font-size: 46px;
+  font-weight: 900;
+  line-height: 1;
+}
+
+.uno-game-screen .reverse-effect.all-drop-effect > span {
+  font-size: 24px;
+  letter-spacing: 0.04em;
+}
+
+.uno-game-screen .reverse-effect small {
+  font: 800 9px "DM Mono", monospace;
+  letter-spacing: 0.14em;
+}
+
+/* Brief non-intrusive toast (never collides with seat-1 cards or gear icon) */
+.uno-game-screen .table-toast {
+  position: absolute;
+  z-index: 45;
+  top: clamp(18px, 2.7vh, 26px);
+  right: clamp(78px, 8.5vw, 130px);
+  left: auto;
+  max-width: min(34vw, 310px);
+  padding: 7px 15px;
+  border: 1px solid rgba(255, 232, 187, 0.42);
+  border-radius: 999px;
+  color: #562313;
+  background: rgba(255, 246, 224, 0.94);
+  box-shadow: 0 10px 22px rgba(39, 10, 5, 0.28);
+  text-align: center;
+  font-size: 11px;
+  font-weight: 800;
+  pointer-events: none;
+}
+
+/* Modals & Animated Victory Celebration */
+.uno-game-screen .uno-modal-backdrop {
+  position: absolute;
+  z-index: 60;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(32, 9, 7, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.uno-game-screen .win-backdrop {
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 44%, rgba(120, 42, 12, 0.52), rgba(26, 7, 5, 0.84));
+}
+
+.uno-game-screen .victory-confetti-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.uno-game-screen .victory-confetti-piece {
+  position: absolute;
+  top: 0;
+  border-radius: 3px;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
+}
+
+.uno-game-screen .uno-help-card,
+.uno-game-screen .uno-win-card {
+  position: relative;
+  width: min(430px, calc(100vw - 32px));
+  padding: 30px;
+  border: 1px solid rgba(255, 220, 151, 0.4);
+  border-radius: 20px;
+  color: #fff3d5;
+  background: linear-gradient(145deg, #77331e, #461b16);
+  box-shadow: 0 25px 70px rgba(28, 6, 4, 0.55);
+  text-align: center;
+}
+
+.uno-game-screen .uno-win-card {
+  overflow: hidden;
+  padding: 34px 28px 28px;
+  border: 2px solid rgba(255, 226, 120, 0.65);
+  border-radius: 26px;
+  background: linear-gradient(160deg, #8b3818 0%, #581e12 58%, #3c110d 100%);
+  box-shadow: 0 28px 80px rgba(20, 4, 2, 0.7), 0 0 42px rgba(255, 205, 62, 0.24);
+}
+
+.uno-game-screen .uno-win-card.local-winner {
+  border-color: #ffe670;
+  box-shadow: 0 28px 80px rgba(20, 4, 2, 0.72), 0 0 54px rgba(255, 218, 72, 0.36);
+}
+
+.uno-game-screen .uno-win-card.local-eliminated {
+  border-color: rgba(255, 102, 114, 0.7);
+  box-shadow: 0 28px 80px rgba(20, 4, 2, 0.72), 0 0 42px rgba(235, 58, 74, 0.28);
+}
+
+.uno-game-screen .uno-win-card.local-eliminated .win-ribbon {
+  background: linear-gradient(100deg, #ff5b69, #c41d2e);
+  color: #fff6f7;
+  border-color: rgba(255, 198, 204, 0.7);
+}
+
+.uno-game-screen .win-card-halo {
+  position: absolute;
+  z-index: 0;
+  left: 50%;
+  top: 26%;
+  width: 340px;
+  height: 340px;
+  margin-left: -170px;
+  margin-top: -170px;
+  background: repeating-conic-gradient(
+    from 0deg,
+    rgba(255, 224, 96, 0.16) 0deg 14deg,
+    transparent 14deg 30deg
+  );
+  -webkit-mask-image: radial-gradient(circle, #000 18%, transparent 68%);
+  mask-image: radial-gradient(circle, #000 18%, transparent 68%);
+  animation: win-rays-spin 10s linear infinite;
+  pointer-events: none;
+}
+
+.uno-game-screen .uno-win-card > *:not(.win-card-halo) {
+  position: relative;
+  z-index: 1;
+}
+
+.uno-game-screen .win-crown-badge {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  margin: 0 auto 10px;
+}
+
+.uno-game-screen .win-crown-float {
+  color: #ffe354;
+  filter: drop-shadow(0 4px 8px rgba(62, 16, 4, 0.65));
+  margin-bottom: -6px;
+  z-index: 2;
+}
+
+.uno-game-screen .win-winner-avatar {
+  width: 82px;
+  height: 82px;
+  display: grid;
+  place-items: center;
+  border: 4px solid #fff5cf;
+  border-radius: 22px;
+  background: linear-gradient(155deg, #ffd857, #ee8718);
+  font-size: 46px;
+  line-height: 1;
+  box-shadow: 0 0 0 5px rgba(255, 222, 86, 0.32), 0 12px 24px rgba(38, 9, 4, 0.5);
+}
+
+.uno-game-screen .win-ribbon {
+  display: inline-block;
+  margin: 4px auto 0;
+  padding: 5px 16px;
+  border: 1.5px solid rgba(255, 240, 178, 0.72);
+  border-radius: 999px;
+  background: linear-gradient(100deg, #ffdc4d, #f5941d);
+  color: #4b1b08;
+  font: 900 11px / 1 "DM Mono", monospace;
+  letter-spacing: 0.16em;
+  box-shadow: 0 4px 12px rgba(40, 10, 4, 0.35);
+}
+
+.uno-game-screen .win-stats-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 10px;
+  margin: 0 auto 22px;
+  max-width: 340px;
+}
+
+.uno-game-screen .win-stats-row > div {
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 222, 158, 0.24);
+  border-radius: 12px;
+  background: rgba(34, 9, 6, 0.36);
+}
+
+.uno-game-screen .win-stats-row small {
+  display: block;
+  color: #f4cc8b;
+  font: 800 8px / 1.2 "DM Mono", monospace;
+  letter-spacing: 0.12em;
+}
+
+.uno-game-screen .win-stats-row strong {
+  display: block;
+  margin-top: 4px;
+  color: #fff6dc;
+  font: 900 18px / 1 "DM Mono", monospace;
+}
+
+.uno-game-screen .uno-help-card h2,
+.uno-game-screen .uno-win-card h2 {
+  margin: 10px 0 6px;
+  font-size: 30px;
+  line-height: 1.05;
+  letter-spacing: -0.05em;
+}
+
+.uno-game-screen .uno-help-card p,
+.uno-game-screen .uno-win-card p {
+  margin: 8px 0 18px;
+  color: #e8cfa9;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.uno-game-screen .uno-modal-backdrop .modal-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: #f4d6b1;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.uno-game-screen .help-ok,
+.uno-game-screen .help-secondary {
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 18px;
+  border-radius: 12px;
+  color: #542315;
+  background: linear-gradient(100deg, #ffe05a, #f39522);
+  font-weight: 900;
+  font-size: 12px;
+  box-shadow: 0 6px 14px rgba(32, 8, 4, 0.35);
+}
+
+.uno-game-screen .help-secondary {
+  margin-left: 8px;
+  border: 1px solid rgba(255, 235, 198, 0.32);
+  color: #fff0d5;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* Classic UNO 4-Quadrant Color Picker Wheel */
+.uno-game-screen .uno-color-backdrop {
+  background: radial-gradient(circle at 50% 50%, rgba(42, 12, 8, 0.58), rgba(14, 4, 4, 0.84));
+  backdrop-filter: blur(6px);
+}
+
+.uno-game-screen .uno-color-stage {
+  display: grid;
+  justify-items: center;
+  gap: 20px;
+  padding: 16px;
+  text-align: center;
+}
+
+.uno-game-screen .wheel-heading {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+}
+
+.uno-game-screen .wheel-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 14px;
+  border: 1.5px solid rgba(255, 240, 178, 0.52);
+  border-radius: 999px;
+  background: rgba(24, 11, 10, 0.88);
+  color: #fff6de;
+  font: 900 11px / 1 "DM Mono", monospace;
+  letter-spacing: 0.14em;
+  box-shadow: 0 8px 18px rgba(18, 4, 3, 0.45);
+}
+
+.uno-game-screen .uno-color-stage.power-draw6 .wheel-tag {
+  border-color: rgba(148, 228, 255, 0.82);
+  background: linear-gradient(120deg, #32185c, #183664);
+  box-shadow: 0 0 20px rgba(154, 108, 255, 0.48);
+}
+
+.uno-game-screen .uno-color-stage.power-draw10 .wheel-tag {
+  border-color: rgba(255, 214, 92, 0.92);
+  background: linear-gradient(120deg, #641122, #9b480a);
+  color: #fff4be;
+  box-shadow: 0 0 24px rgba(255, 184, 38, 0.56);
+}
+
+.uno-game-screen .wheel-tag-dots {
+  display: inline-flex;
+  gap: 2.5px;
+}
+
+.uno-game-screen .wheel-tag-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.uno-game-screen .wheel-tag-dots i.r { background: #ff3c4d; }
+.uno-game-screen .wheel-tag-dots i.b { background: #2c88f6; }
+.uno-game-screen .wheel-tag-dots i.y { background: #ffd22e; }
+.uno-game-screen .wheel-tag-dots i.g { background: #28c75d; }
+
+.uno-game-screen .wheel-heading h2 {
+  margin: 0;
+  color: #fff7e2;
+  font-size: clamp(24px, 2.7vw, 32px);
+  font-weight: 900;
+  letter-spacing: -0.04em;
+  text-shadow: 0 3px 10px rgba(16, 4, 3, 0.72);
+}
+
+.uno-game-screen .wheel-heading p {
+  margin: 0;
+  color: #f0d7b1;
+  font-size: 12px;
+  font-weight: 700;
+  text-shadow: 0 2px 6px rgba(16, 4, 3, 0.65);
+}
+
+.uno-game-screen .uno-color-wheel {
+  position: relative;
+  width: clamp(256px, 31vw, 318px);
+  height: clamp(256px, 31vw, 318px);
+  display: grid;
+  place-items: center;
+}
+
+.uno-game-screen .wheel-outer-halo {
+  position: absolute;
+  inset: -12px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 244, 210, 0.28);
+  background: radial-gradient(circle, rgba(255, 224, 130, 0.16) 44%, rgba(255, 255, 255, 0.08) 69%, transparent 74%);
+  box-shadow: 0 22px 54px rgba(12, 3, 2, 0.65), inset 0 0 26px rgba(255, 255, 255, 0.12);
+  pointer-events: none;
+}
+
+.uno-game-screen .wheel-quad-grid {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 10px;
+}
+
+.uno-game-screen .wheel-slice {
+  position: relative;
+  overflow: hidden;
+  border: 3px solid rgba(255, 255, 255, 0.88);
+  cursor: pointer;
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease, filter 0.18s ease;
+}
+
+.uno-game-screen .wheel-slice-sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0) 52%);
+  pointer-events: none;
+}
+
+.uno-game-screen .wheel-slice-label {
+  position: absolute;
+  z-index: 2;
+  font: 900 clamp(13px, 1.35vw, 16px) / 1 "Arial Black", Arial, sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+.uno-game-screen .wheel-slice.quad-tl {
+  border-radius: 100% 14px 16px 14px;
+  color: #ffffff;
+  background: radial-gradient(circle at 74% 74%, #ff6c78 0%, #eb1d32 48%, #a60a1c 100%);
+  box-shadow: inset 3px 3px 0 rgba(255, 255, 255, 0.42), inset -3px -4px 0 rgba(88, 0, 10, 0.4), 0 10px 20px rgba(22, 4, 4, 0.45);
+}
+
+.uno-game-screen .wheel-slice.quad-tl .wheel-slice-label {
+  left: 46%;
+  top: 46%;
+  transform: translate(-50%, -50%);
+  text-shadow: 0 2px 4px rgba(96, 6, 16, 0.72);
+}
+
+.uno-game-screen .wheel-slice.quad-tr {
+  border-radius: 14px 100% 14px 16px;
+  color: #ffffff;
+  background: radial-gradient(circle at 26% 74%, #6bb8ff 0%, #1973d6 48%, #0a4494 100%);
+  box-shadow: inset -3px 3px 0 rgba(255, 255, 255, 0.42), inset 3px -4px 0 rgba(6, 30, 82, 0.4), 0 10px 20px rgba(22, 4, 4, 0.45);
+}
+
+.uno-game-screen .wheel-slice.quad-tr .wheel-slice-label {
+  right: 46%;
+  top: 46%;
+  transform: translate(50%, -50%);
+  text-shadow: 0 2px 4px rgba(8, 30, 76, 0.72);
+}
+
+.uno-game-screen .wheel-slice.quad-bl {
+  border-radius: 14px 16px 14px 100%;
+  color: #3a1f02;
+  background: radial-gradient(circle at 74% 26%, #fff380 0%, #ffc81c 50%, #cf8600 100%);
+  box-shadow: inset 3px -3px 0 rgba(255, 255, 255, 0.52), inset -3px 4px 0 rgba(132, 74, 0, 0.3), 0 10px 20px rgba(22, 4, 4, 0.45);
+}
+
+.uno-game-screen .wheel-slice.quad-bl .wheel-slice-label {
+  left: 46%;
+  bottom: 46%;
+  transform: translate(-50%, 50%);
+  text-shadow: 0 1px 0 rgba(255, 252, 224, 0.65);
+}
+
+.uno-game-screen .wheel-slice.quad-br {
+  border-radius: 16px 14px 100% 14px;
+  color: #ffffff;
+  background: radial-gradient(circle at 26% 26%, #5ee683 0%, #19a34a 50%, #09682e 100%);
+  box-shadow: inset -3px -3px 0 rgba(255, 255, 255, 0.36), inset 3px 4px 0 rgba(6, 62, 24, 0.4), 0 10px 20px rgba(22, 4, 4, 0.45);
+}
+
+.uno-game-screen .wheel-slice.quad-br .wheel-slice-label {
+  right: 46%;
+  bottom: 46%;
+  transform: translate(50%, 50%);
+  text-shadow: 0 2px 4px rgba(5, 58, 22, 0.72);
+}
+
+.uno-game-screen .wheel-slice.quad-tl:hover,
+.uno-game-screen .wheel-slice.quad-tl:focus-visible {
+  transform: translate(-6px, -6px) scale(1.055);
+  box-shadow: inset 3px 3px 0 rgba(255, 255, 255, 0.6), 0 0 28px rgba(255, 62, 79, 0.85);
+}
+
+.uno-game-screen .wheel-slice.quad-tr:hover,
+.uno-game-screen .wheel-slice.quad-tr:focus-visible {
+  transform: translate(6px, -6px) scale(1.055);
+  box-shadow: inset -3px 3px 0 rgba(255, 255, 255, 0.6), 0 0 28px rgba(64, 160, 255, 0.85);
+}
+
+.uno-game-screen .wheel-slice.quad-bl:hover,
+.uno-game-screen .wheel-slice.quad-bl:focus-visible {
+  transform: translate(-6px, 6px) scale(1.055);
+  box-shadow: inset 3px -3px 0 rgba(255, 255, 255, 0.7), 0 0 28px rgba(255, 212, 54, 0.88);
+}
+
+.uno-game-screen .wheel-slice.quad-br:hover,
+.uno-game-screen .wheel-slice.quad-br:focus-visible {
+  transform: translate(6px, 6px) scale(1.055);
+  box-shadow: inset -3px -3px 0 rgba(255, 255, 255, 0.56), 0 0 28px rgba(52, 214, 102, 0.85);
+}
+
+.uno-game-screen .wheel-slice:active {
+  filter: brightness(0.95);
+}
+
+.uno-game-screen .wheel-center-hub {
+  position: absolute;
+  z-index: 6;
+  left: 50%;
+  top: 50%;
+  width: 34%;
+  height: 34%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.uno-game-screen .wheel-hub-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(from -45deg, #ff3c4d 0deg 90deg, #2c88f6 90deg 180deg, #28c75d 180deg 270deg, #ffd22e 270deg 360deg);
+  box-shadow: 0 8px 24px rgba(10, 2, 2, 0.68), 0 0 0 3px #ffffff;
+  animation: win-rays-spin 12s linear infinite;
+}
+
+.uno-game-screen .wheel-hub-core {
+  position: relative;
+  z-index: 2;
+  width: calc(100% - 10px);
+  height: calc(100% - 10px);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: radial-gradient(circle at 36% 28%, #282436, #0d0b14 82%);
+  box-shadow: inset 0 2px 8px rgba(255, 255, 255, 0.24);
+}
+
+.uno-game-screen .wheel-hub-card {
+  display: grid;
+  place-items: center;
+  transform: scale(0.56) rotate(-7deg);
+}
+
+.uno-game-screen .wheel-hub-card .uno-card.small {
+  width: 78px;
+}
+
+/* Responsive adjustments */
+@media (max-width: 1100px) {
+  .uno-game-screen .opponent-seat.seat-1 { left: 40%; }
+  .uno-game-screen .opponent-seat.seat-2 { left: 15%; }
+  .uno-game-screen .opponent-seat.seat-3 { left: 85%; }
+  .uno-game-screen .seat-1 .opponent-cards { left: clamp(120px, 14vw, 175px); }
+  .uno-game-screen .player-hand-row {
+    left: clamp(72px, 11vw, 180px);
+    right: clamp(120px, 14vw, 200px);
+    grid-template-columns: 102px minmax(0, 1fr);
+  }
+  .uno-game-screen .self-badge { width: 102px !important; }
+  .uno-game-screen .game-chat-area { left: 4%; }
+  .uno-game-screen .uno-call-button { right: 4%; }
+  .uno-game-screen .end-turn-button { right: 4%; }
+}
+
+@media (max-height: 700px) and (min-width: 681px) {
+  .uno-game-screen .game-avatar-shell { width: 58px; height: 58px; }
+  .uno-game-screen .game-avatar { font-size: 32px; border-width: 3px; border-radius: 14px; }
+  .uno-game-screen .game-player-copy { min-width: 88px; padding: 3px 9px; }
+  .uno-game-screen .game-player-copy strong { font-size: 10px; }
+  .uno-game-screen { --draw-pile-y: 25%; }
+  .uno-game-screen .uno-draw-pile { width: clamp(68px, 6.2vw, 88px); }
+  .uno-game-screen .seat-2 .opponent-cards,
+  .uno-game-screen .seat-3 .opponent-cards { top: clamp(110px, 21vh, 165px); }
+  .uno-game-screen .direction-orbit-position { width: clamp(190px, 21vw, 280px); height: clamp(190px, 21vw, 280px); }
+  .uno-game-screen .discard-wrap { width: clamp(68px, 6.8vw, 90px); }
+  .uno-game-screen .player-zone { height: 190px; }
+  .uno-game-screen .player-hand-row .hand { min-height: 132px; }
+  .uno-game-screen .uno-call-button { width: 84px; height: 84px; bottom: 18px; }
+}
+
+@media (max-width: 680px) {
+  html:has(.uno-game-screen), body:has(.uno-game-screen) {
+    height: auto;
+    min-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+  .uno-game-screen {
+    --draw-pile-x: 34%;
+    --draw-pile-y: 30%;
+    position: relative;
+    width: 100%;
+    height: auto;
+    min-height: 100dvh;
+    overflow: hidden;
+  }
+  .uno-game-screen .room-backdrop,
+  .uno-game-screen .wood-table,
+  .uno-game-screen .uno-table-area { min-height: 100dvh; }
+  .uno-game-screen .uno-hud { top: 12px; left: 12px; right: 12px; }
+  .uno-game-screen .table-toast {
+    top: 118px;
+    left: 0;
+    right: 0;
+    margin-inline: auto;
+    width: fit-content;
+    max-width: calc(100vw - 44px);
+    font-size: 10px;
+  }
+  .uno-game-screen .hud-stopwatch-svg { width: 28px; height: 28px; }
+  .uno-game-screen .round-clock strong { font-size: 20px; }
+  .uno-game-screen .hud-icon { width: 38px; height: 38px; }
+  .uno-game-screen .opponent-seat.seat-1 { top: 44px; left: 36%; }
+  .uno-game-screen .opponent-seat.seat-2 { top: 29%; left: 13%; }
+  .uno-game-screen .opponent-seat.seat-3 { top: 29%; left: 87%; }
+  .uno-game-screen .game-player-pill { width: 88px; }
+  .uno-game-screen .game-avatar-shell { width: 50px; height: 50px; }
+  .uno-game-screen .game-avatar { border-width: 3px; border-radius: 12px; font-size: 28px; }
+  .uno-game-screen .game-player-copy { min-width: 74px; padding: 2px 7px 3px; }
+  .uno-game-screen .game-player-copy strong { font-size: 9px; }
+  .uno-game-screen .seat-1 .opponent-cards { left: 108px; top: 32px; width: 140px; height: 80px; }
+  .uno-game-screen .seat-2 .opponent-cards { left: 26px; top: 142px; width: 130px; height: 140px; }
+  .uno-game-screen .seat-3 .opponent-cards { left: -26px; top: 142px; width: 130px; height: 140px; }
+  .uno-game-screen .opponent-cards .uno-card-back,
+  .uno-game-screen .opponent-cards .opponent-face-card {
+    transform: translate(-50%, -50%) translate(var(--fan-x-mobile, var(--fan-x)), var(--fan-y-mobile, var(--fan-y))) rotate(var(--fan-angle-mobile, var(--fan-angle)));
+  }
+  .uno-game-screen .uno-card-back { width: 46px; border-width: 2.5px; border-radius: 7px; }
+  .uno-game-screen .seat-1 .uno-card-back,
+  .uno-game-screen .seat-1 .opponent-face-card .uno-card { width: 38px; border-width: 2px; border-radius: 7px; }
+  .uno-game-screen .uno-draw-station { width: 86px; height: 112px; }
+  .uno-game-screen .uno-draw-pile { width: 58px; }
+  .uno-game-screen .uno-draw-pile .deck-top-face { border-width: 3px; border-radius: 9px; }
+  .uno-game-screen .uno-discard-zone { left: 51%; top: 50%; width: 205px; height: 195px; }
+  .uno-game-screen .direction-orbit-position { width: 195px; height: 195px; }
+  .uno-game-screen .discard-wrap { width: 62px; }
+  .uno-game-screen .uno-card.small { width: 62px; border-width: 3px; border-radius: 9px; }
+  .uno-game-screen .uno-card.small .card-symbol { font-size: 32px; }
+  .uno-game-screen .player-zone { height: 270px; }
+  .uno-game-screen .player-hand-row {
+    left: 4%;
+    right: 4%;
+    bottom: 92px;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .uno-game-screen .self-badge { width: auto !important; bottom: auto !important; justify-content: flex-start; }
+  .uno-game-screen .player-hand-row .hand,
+  .uno-game-screen .player-hand-row.crowded .hand {
+    width: 100%;
+    min-height: 112px;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 18px 16px 6px 4px;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .uno-game-screen .player-hand-row .hand::-webkit-scrollbar { display: none; }
+  .uno-game-screen .player-hand-row .hand > div { margin-left: -15px; }
+  .uno-game-screen .player-hand-row .hand .uno-card { width: clamp(48px, 13vw, 60px); border-width: 3px; border-radius: 9px; }
+  .uno-game-screen .player-hand-row .hand .card-symbol { font-size: 30px; }
+  .uno-game-screen .uno-card .card-corner.corner-icon { width: 12px; height: 11px; }
+  .uno-game-screen .uno-card .card-corner.corner-all-drop { width: 14px; height: 12px; }
+  .uno-game-screen .uno-color-wheel { width: 236px; height: 236px; }
+  .uno-game-screen .wheel-hub-card { transform: scale(0.58) rotate(-7deg); }
+  .uno-game-screen .uno-call-button { right: 16px; bottom: 14px; width: 76px; height: 74px; }
+  .uno-game-screen .end-turn-button { right: 98px; bottom: 28px; }
+  .uno-game-screen .game-chat-area { left: 16px; bottom: 16px; }
+  .uno-game-screen .skip-effect { transform: translateX(-50%) scale(0.76); }
+  .uno-game-screen .mercy-out-banner {
+    padding: 12px 14px;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+/* Mercy >24 Cards Knock-Out & Wild PICK Effect Styles */
+.uno-game-screen .opponent-seat.seat-eliminated .game-player-pill,
+.uno-game-screen .game-player-pill.eliminated {
+  opacity: 0.72;
+  filter: saturate(0.45) drop-shadow(0 6px 10px rgba(46, 12, 5, 0.38));
+}
+
+.uno-game-screen .uno-out-badge {
+  position: absolute;
+  z-index: 6;
+  left: 50%;
+  bottom: -6px;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border: 1.5px solid #ffd2d6;
+  border-radius: 999px;
+  background: linear-gradient(120deg, #e02839, #9f1120);
+  color: #fff6f7;
+  font: 900 9px / 1.1 "DM Mono", monospace;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  box-shadow: 0 3px 8px rgba(32, 6, 8, 0.52);
+}
+
+.uno-game-screen .player-zone.player-out .player-hand-row {
+  bottom: 18px;
+  align-items: center;
+}
+
+.uno-game-screen .mercy-out-banner {
+  width: min(100%, 540px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 16px;
+  border: 1.5px solid rgba(255, 146, 156, 0.52);
+  border-radius: 16px;
+  background: linear-gradient(145deg, rgba(64, 14, 18, 0.94), rgba(34, 8, 12, 0.94));
+  box-shadow: 0 14px 30px rgba(18, 4, 6, 0.56);
+  pointer-events: auto;
+}
+
+.uno-game-screen .mercy-out-copy {
+  display: grid;
+  gap: 3px;
+  color: #fff3eb;
+}
+
+.uno-game-screen .mercy-out-pill {
+  width: fit-content;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(235, 58, 74, 0.28);
+  border: 1px solid rgba(255, 142, 154, 0.5);
+  color: #ffb8bf;
+  font: 900 9px / 1 "DM Mono", monospace;
+  letter-spacing: 0.1em;
+}
+
+.uno-game-screen .mercy-out-copy strong {
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+}
+
+.uno-game-screen .mercy-out-copy small {
+  color: #e6c6be;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.uno-game-screen .mercy-out-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.uno-game-screen .mercy-out-actions .help-ok,
+.uno-game-screen .mercy-out-actions .help-secondary {
+  min-height: 36px;
+  padding: 0 12px;
+  margin-left: 0;
+  font-size: 11px;
+}
+
+.uno-game-screen .skip-effect.draw-pop .draw-pop-num.pick-pop-label {
+  font-size: 20px;
+  letter-spacing: 0.04em;
+}

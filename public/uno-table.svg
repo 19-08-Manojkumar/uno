@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <radialGradient id="rug" cx="50%" cy="52%" r="65%">
+      <stop offset="0%" stop-color="#e35318"/>
+      <stop offset="55%" stop-color="#c93f10"/>
+      <stop offset="100%" stop-color="#8b220a"/>
+    </radialGradient>
+    <radialGradient id="top-rug" cx="50%" cy="0%" r="85%">
+      <stop offset="0%" stop-color="#a83e35"/>
+      <stop offset="100%" stop-color="#7c2823"/>
+    </radialGradient>
+    <pattern id="wood-floor" width="240" height="120" patternUnits="userSpaceOnUse">
+      <rect width="240" height="120" fill="#9a5b39"/>
+      <path d="M0 0H240M0 60H240M120 0V60M0 60V120" stroke="#6f3a21" stroke-width="3" stroke-opacity=".42"/>
+      <path d="M14 22c44-8 82 7 128-3M30 88c52-9 98 6 154-4" fill="none" stroke="#b9774d" stroke-opacity=".24" stroke-width="2"/>
+    </pattern>
+    <radialGradient id="table-top" cx="49%" cy="44%" r="66%">
+      <stop offset="0%" stop-color="#f8ac6b"/>
+      <stop offset="48%" stop-color="#eb9350"/>
+      <stop offset="84%" stop-color="#d4783c"/>
+      <stop offset="100%" stop-color="#b75b2b"/>
+    </radialGradient>
+    <linearGradient id="table-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#df8647"/>
+      <stop offset="55%" stop-color="#b55d2c"/>
+      <stop offset="100%" stop-color="#7c3518"/>
+    </linearGradient>
+    <radialGradient id="table-glow" cx="48%" cy="42%" r="62%">
+      <stop offset="0%" stop-color="#ffe7b6" stop-opacity=".28"/>
+      <stop offset="60%" stop-color="#ffd08d" stop-opacity=".06"/>
+      <stop offset="100%" stop-color="#4e1a0b" stop-opacity=".26"/>
+    </radialGradient>
+    <linearGradient id="chair-wood" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d68153"/>
+      <stop offset="100%" stop-color="#8b4226"/>
+    </linearGradient>
+    <radialGradient id="chair-cushion" cx="45%" cy="35%" r="70%">
+      <stop offset="0%" stop-color="#ea8c66"/>
+      <stop offset="100%" stop-color="#b55132"/>
+    </radialGradient>
+    <filter id="table-drop" x="-15%" y="-15%" width="130%" height="140%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+    <filter id="soft-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <clipPath id="table-surface-clip">
+      <ellipse cx="800" cy="495" rx="642" ry="416"/>
+    </clipPath>
+  </defs>
+
+  <!-- Warm wood floor base + cozy orange rug -->
+  <rect width="1600" height="900" fill="url(#wood-floor)"/>
+  <path d="M55 95 C140 60 1460 60 1545 95 L1575 885 C1460 910 140 910 25 885 Z" fill="url(#rug)"/>
+  <ellipse cx="800" cy="-20" rx="520" ry="95" fill="url(#top-rug)" stroke="#c75942" stroke-width="5" opacity=".9"/>
+
+  <!-- Subtle room props matching cozy playroom -->
+  <!-- Top-left chair & small book stack -->
+  <g transform="translate(465 28)" opacity=".92">
+    <rect x="0" y="0" width="76" height="58" rx="12" fill="#835d52" stroke="#53342c" stroke-width="3"/>
+    <rect x="-6" y="42" width="84" height="20" rx="6" fill="#5e4361"/>
+    <rect x="-2" y="54" width="80" height="20" rx="6" fill="#b45b42"/>
+  </g>
+  <g transform="translate(556 -8)" opacity=".95">
+    <rect x="0" y="0" width="128" height="106" rx="34" fill="url(#chair-wood)" stroke="#6f2f18" stroke-width="5"/>
+    <ellipse cx="64" cy="78" rx="46" ry="30" fill="url(#chair-cushion)"/>
+  </g>
+
+  <!-- Left chair -->
+  <g transform="translate(60 120) rotate(-32 100 110)">
+    <ellipse cx="105" cy="145" rx="108" ry="86" fill="#461306" opacity=".32" filter="url(#soft-shadow)"/>
+    <path d="M18 118 C14 48 48 16 108 16 C168 16 202 48 198 118 L184 198 C148 214 68 214 32 198 Z" fill="url(#chair-wood)" stroke="#703018" stroke-width="5"/>
+    <path d="M36 112 C34 60 62 34 108 34 C154 34 182 60 180 112" fill="none" stroke="#eb9e6c" stroke-width="4" stroke-opacity=".48"/>
+    <ellipse cx="108" cy="146" rx="74" ry="52" fill="url(#chair-cushion)" stroke="#954126" stroke-width="3"/>
+  </g>
+
+  <!-- Right chair -->
+  <g transform="translate(1320 120) rotate(32 100 110)">
+    <ellipse cx="105" cy="145" rx="108" ry="86" fill="#461306" opacity=".32" filter="url(#soft-shadow)"/>
+    <path d="M18 118 C14 48 48 16 108 16 C168 16 202 48 198 118 L184 198 C148 214 68 214 32 198 Z" fill="url(#chair-wood)" stroke="#703018" stroke-width="5"/>
+    <path d="M36 112 C34 60 62 34 108 34 C154 34 182 60 180 112" fill="none" stroke="#eb9e6c" stroke-width="4" stroke-opacity=".48"/>
+    <ellipse cx="108" cy="146" rx="74" ry="52" fill="url(#chair-cushion)" stroke="#954126" stroke-width="3"/>
+  </g>
+
+  <!-- Top-right nightstand corner -->
+  <g transform="translate(1415 -14) rotate(12)" opacity=".92">
+    <rect x="0" y="0" width="210" height="150" rx="14" fill="#c78352" stroke="#854826" stroke-width="5"/>
+    <rect x="16" y="18" width="160" height="62" rx="8" fill="#885873" opacity=".88"/>
+  </g>
+
+  <!-- Bottom-left crayons & box -->
+  <g transform="translate(14 705) rotate(-14)" opacity=".9">
+    <rect x="0" y="48" width="84" height="54" rx="8" fill="#ea8a35" stroke="#994213" stroke-width="3"/>
+    <rect x="8" y="56" width="68" height="18" rx="4" fill="#ffcf53"/>
+    <rect x="20" y="18" width="52" height="10" rx="4" fill="#2c75cb"/>
+    <rect x="36" y="34" width="54" height="10" rx="4" fill="#32a852"/>
+  </g>
+
+  <!-- Bottom-right tucked book -->
+  <g transform="translate(1425 710) rotate(-32)" opacity=".88">
+    <rect x="0" y="0" width="120" height="84" rx="8" fill="#63537d" stroke="#3c2f52" stroke-width="4"/>
+    <rect x="8" y="6" width="104" height="72" rx="5" fill="#7c6c97"/>
+  </g>
+
+  <!-- Table shadow on rug -->
+  <ellipse cx="800" cy="534" rx="684" ry="444" fill="#2d0902" opacity=".46" filter="url(#table-drop)"/>
+
+  <!-- Thick outer wooden rim -->
+  <ellipse cx="800" cy="506" rx="676" ry="436" fill="url(#table-rim)" stroke="#6c2d15" stroke-width="7"/>
+  <ellipse cx="800" cy="496" rx="671" ry="430" fill="#d97f42"/>
+  <ellipse cx="800" cy="495" rx="648" ry="420" fill="#a85529"/>
+
+  <!-- Main tabletop surface -->
+  <ellipse cx="800" cy="495" rx="642" ry="416" fill="url(#table-top)"/>
+
+  <!-- Wood planks & subtle perspective grain -->
+  <g clip-path="url(#table-surface-clip)">
+    <g stroke="#994823" stroke-opacity=".22" stroke-width="2.5">
+      <line x1="255" y1="75" x2="180" y2="920"/>
+      <line x1="395" y1="75" x2="350" y2="920"/>
+      <line x1="535" y1="75" x2="515" y2="920"/>
+      <line x1="670" y1="75" x2="665" y2="920"/>
+      <line x1="800" y1="75" x2="800" y2="920"/>
+      <line x1="930" y1="75" x2="935" y2="920"/>
+      <line x1="1065" y1="75" x2="1085" y2="920"/>
+      <line x1="1205" y1="75" x2="1250" y2="920"/>
+      <line x1="1345" y1="75" x2="1420" y2="920"/>
+    </g>
+    <g stroke="#ffd19a" stroke-opacity=".14" stroke-width="1.5">
+      <line x1="258" y1="75" x2="183" y2="920"/>
+      <line x1="398" y1="75" x2="353" y2="920"/>
+      <line x1="538" y1="75" x2="518" y2="920"/>
+      <line x1="673" y1="75" x2="668" y2="920"/>
+      <line x1="803" y1="75" x2="803" y2="920"/>
+      <line x1="933" y1="75" x2="938" y2="920"/>
+      <line x1="1068" y1="75" x2="1088" y2="920"/>
+      <line x1="1208" y1="75" x2="1253" y2="920"/>
+      <line x1="1348" y1="75" x2="1423" y2="920"/>
+    </g>
+    <g fill="none" stroke="#a65229" stroke-opacity=".11" stroke-width="2">
+      <path d="M290 120 Q315 320 270 520 T240 860"/>
+      <path d="M585 90 Q605 310 578 550 T565 880"/>
+      <path d="M860 85 Q880 290 855 520 T870 890"/>
+      <path d="M1140 110 Q1125 340 1165 560 T1195 880"/>
+    </g>
+    <rect x="140" y="70" width="1320" height="850" fill="url(#table-glow)"/>
+
+    <!-- Subtle embossed UNO oval watermark at center of wooden table -->
+    <g transform="translate(800 486) rotate(-14) scale(1.22, 0.88)" opacity=".11">
+      <ellipse cx="0" cy="0" rx="142" ry="86" fill="#63260f" stroke="#ffd8a8" stroke-width="5"/>
+      <text x="0" y="28" text-anchor="middle" fill="#63260f" stroke="#ffd8a8" stroke-width="2" paint-order="stroke" font-family="Arial Black, Impact, sans-serif" font-size="88" font-weight="900" font-style="italic" letter-spacing="-5">UNO</text>
+    </g>
+  </g>
+
+  <!-- Crisp warm inner bevel highlight on table rim -->
+  <ellipse cx="800" cy="495" rx="642" ry="416" fill="none" stroke="#ffcf96" stroke-opacity=".42" stroke-width="3"/>
+  <ellipse cx="800" cy="495" rx="652" ry="422" fill="none" stroke="#893f1d" stroke-opacity=".45" stroke-width="3"/>
+</svg>

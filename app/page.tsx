@@ -1,0 +1,3242 @@
+﻿"use client";
+
+import { type CSSProperties, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "framer-motion";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Flame, Gamepad2, Link2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
+import { activePlayer, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, HouseRules, MERCY_HAND_LIMIT, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
+import { supabase } from "../lib/supabase";
+
+type View = "home" | "create" | "join" | "lobby" | "game";
+type Profile = { id: string; name: string; avatar: string };
+type RoomPlayer = Profile & { ready: boolean; host?: boolean; connected?: boolean };
+type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number };
+type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState };
+
+async function ensureOnlineProfile(profile: Profile): Promise<Profile> {
+  if (!supabase) throw new Error("Add your Supabase project URL and publishable key to .env.local, then restart the app.");
+  let { data: { session } } = await supabase.auth.getSession();
+  if (!session) {
+    const { data, error } = await supabase.auth.signInAnonymously();
+    if (error) throw new Error("Enable Anonymous sign-ins in Supabase Auth: " + error.message);
+    session = data.session;
+  }
+  if (!session?.user) throw new Error("Supabase could not create a guest player session.");
+  const cleanedName = profile.name.trim();
+  const identity = { ...profile, id: session.user.id, name: cleanedName.length >= 2 ? cleanedName.slice(0, 18) : "Player One" };
+  const { error } = await supabase.from("player_profiles").upsert({
+    id: identity.id,
+    username: identity.name,
+    avatar: identity.avatar,
+  }, { onConflict: "id" });
+  if (error) throw new Error("Could not save your player profile: " + error.message);
+  return identity;
+}
+
+async function onlineRequest<T>(path: string, body?: unknown): Promise<T> {
+  if (!supabase) throw new Error("Add your Supabase project URL and publishable key to .env.local, then restart the app.");
+  const { data: { session }, error } = await supabase.auth.getSession();
+  if (error || !session) throw new Error("Your guest session expired. Reload the page and try again.");
+  const response = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: "Bearer " + session.access_token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "The online game request failed.");
+  return result as T;
+}
+
+async function fetchRoomPlayers(roomId: string, hostId: string): Promise<RoomPlayer[]> {
+  if (!supabase) return [];
+  const { data: seats, error: seatError } = await supabase.from("room_players")
+    .select("player_id, ready, connected, joined_at").eq("room_id", roomId).order("joined_at", { ascending: true });
+  if (seatError) throw seatError;
+  const ids = (seats || []).map((seat) => seat.player_id);
+  if (!ids.length) return [];
+  const { data: profiles, error: profileError } = await supabase.from("player_profiles")
+    .select("id, username, avatar").in("id", ids);
+  if (profileError) throw profileError;
+  return (seats || []).flatMap((seat) => {
+    const player = (profiles || []).find((item) => item.id === seat.player_id);
+    return player ? [{
+      id: player.id,
+      name: player.username,
+      avatar: player.avatar,
+      ready: seat.ready,
+      connected: seat.connected,
+      host: player.id === hostId,
+    }] : [];
+  });
+}
+
+const avatars = ["\u{1F98A}", "\u{1F984}", "\u{1F43C}", "\u{1F438}", "\u{1F42F}", "\u{1F419}", "\u{1F989}", "\u{1F432}"];
+const migratedAvatars: Record<string, string> = {
+  "\u00f0\u0178\u00a6\u0160": avatars[0],
+  "\u00f0\u0178\u00a6\u201e": avatars[1],
+  "\u00f0\u0178\u0090\u00bc": avatars[2],
+  "\u00f0\u0178\u0090\u00b8": avatars[3],
+  "\u00f0\u0178\u0090\u00af": avatars[4],
+  "\u00f0\u0178\u0090\u2122": avatars[5],
+  "\u00f0\u0178\u00a6\u2030": avatars[6],
+  "\u00f0\u0178\u0090\u00b2": avatars[7],
+};
+const colors: { key: Exclude<Color, "wild">; label: string }[] = [
+  { key: "red", label: "Red" }, { key: "blue", label: "Blue" }, { key: "green", label: "Green" }, { key: "yellow", label: "Yellow" },
+];
+const TURN_TIMEOUT_MS = 12000;
+
+function normalizeAvatar(avatar: unknown): string {
+  if (typeof avatar !== "string") return avatars[0];
+  return migratedAvatars[avatar] ?? (avatars.includes(avatar) ? avatar : avatars[0]);
+}
+
+function initialProfile(): Profile {
+  if (typeof window !== "undefined") {
+    const stored = localStorage.getItem("uno-arena-profile");
+    if (stored) {
+      const profile: Profile = JSON.parse(stored);
+      return { ...profile, avatar: normalizeAvatar(profile.avatar) };
+    }
+  }
+  return { id: crypto.randomUUID(), name: "Player One", avatar: avatars[0] };
+}
+
+function cardGlyph(card: Card): string | number {
+  if (card.kind === "number") return card.value ?? "";
+  return { skip: "\u2298", skipAll: "\u27f3", reverse: "\u21c4", draw2: "+2", draw4: "+4", draw6: "+6", draw10: "+10", drawAll: "ALL", drawPile: "PICK", wild: "W", wild4: "+4" }[card.kind];
+}
+
+const COLOR_HEX: Record<Exclude<Color, "wild">, { light: string; main: string; dark: string }> = {
+  red: { light: "#ff4e5d", main: "#e4172d", dark: "#9e091b" },
+  blue: { light: "#53a7ff", main: "#1770d8", dark: "#0a4396" },
+  green: { light: "#4ae073", main: "#16a046", dark: "#08662e" },
+  yellow: { light: "#ffed69", main: "#ffc617", dark: "#d68a00" },
+};
+
+function WildMarkSvg({ className = "" }: { className?: string }) {
+  const uid = useId().replace(/:/g, "");
+  return (
+    <svg className={`card-wild-svg ${className}`} viewBox="0 0 100 100" aria-hidden="true">
+      <defs>
+        <linearGradient id={`w-r-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#ff4958" />
+          <stop offset="100%" stopColor="#cf0e24" />
+        </linearGradient>
+        <linearGradient id={`w-b-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#4da3ff" />
+          <stop offset="100%" stopColor="#105bc2" />
+        </linearGradient>
+        <linearGradient id={`w-y-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#ffec63" />
+          <stop offset="100%" stopColor="#eda700" />
+        </linearGradient>
+        <linearGradient id={`w-g-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#43dc6f" />
+          <stop offset="100%" stopColor="#0f8d3c" />
+        </linearGradient>
+      </defs>
+      <circle cx="50" cy="50" r="44" fill="#ffffff" />
+      <path d="M50 50 L50 9 A41 41 0 0 0 9 50 Z" fill={`url(#w-r-${uid})`} />
+      <path d="M50 50 L91 50 A41 41 0 0 0 50 9 Z" fill={`url(#w-b-${uid})`} />
+      <path d="M50 50 L9 50 A41 41 0 0 0 50 91 Z" fill={`url(#w-y-${uid})`} />
+      <path d="M50 50 L50 91 A41 41 0 0 0 91 50 Z" fill={`url(#w-g-${uid})`} />
+      <line x1="50" y1="8" x2="50" y2="92" stroke="#ffffff" strokeWidth="3.5" />
+      <line x1="8" y1="50" x2="92" y2="50" stroke="#ffffff" strokeWidth="3.5" />
+      <path d="M22 28 A34 34 0 0 1 68 18" fill="none" stroke="rgba(255,255,255,0.42)" strokeWidth="4.5" strokeLinecap="round" />
+      <circle cx="50" cy="50" r="42" fill="none" stroke="#ffffff" strokeWidth="4.5" />
+    </svg>
+  );
+}
+
+function WildPowerCardSvg({ kind }: { kind: "wild4" | "draw6" | "draw10" }) {
+  const uid = useId().replace(/:/g, "");
+  const isSix = kind === "draw6";
+  const isTen = kind === "draw10";
+  const label = isTen ? "+10" : isSix ? "+6" : "+4";
+
+  const miniCards = isTen
+    ? [
+        { x: 16, y: 31, rot: -26, fill: "#8f132a", accent: "#ff9b42" },
+        { x: 56, y: 27, rot: 25, fill: "#133d8f", accent: "#60c5ff" },
+        { x: 20, y: 38, rot: -17, fill: "#e8192e", accent: "#ff727c" },
+        { x: 32, y: 24, rot: -6, fill: "#1873d8", accent: "#6fb6ff" },
+        { x: 46, y: 22, rot: 7, fill: "#ffca18", accent: "#fff18b" },
+        { x: 56, y: 34, rot: 18, fill: "#19a54a", accent: "#6ef097" },
+      ]
+    : isSix
+      ? [
+          { x: 16, y: 36, rot: -23, fill: "#7a1496", accent: "#df78ff" },
+          { x: 56, y: 32, rot: 22, fill: "#0e5c82", accent: "#56dcff" },
+          { x: 22, y: 40, rot: -14, fill: "#e8192e", accent: "#ff737d" },
+          { x: 34, y: 25, rot: -4, fill: "#1873d8", accent: "#71b8ff" },
+          { x: 48, y: 25, rot: 8, fill: "#ffca18", accent: "#fff28e" },
+          { x: 54, y: 41, rot: 17, fill: "#19a54a", accent: "#70f099" },
+        ]
+      : [
+          { x: 22, y: 42, rot: -15, fill: "#e8192e", accent: "#ff7580" },
+          { x: 35, y: 27, rot: -3, fill: "#1873d8", accent: "#70b8ff" },
+          { x: 48, y: 29, rot: 9, fill: "#ffca18", accent: "#fff08a" },
+          { x: 55, y: 43, rot: 18, fill: "#19a54a", accent: "#6ff098" },
+        ];
+
+  return (
+    <svg className={`card-wild-power-svg ${kind}`} viewBox="0 0 100 140" aria-hidden="true">
+      <defs>
+        <radialGradient id={`aura-${uid}`} cx="50%" cy="48%" r="50%">
+          <stop offset="0%" stopColor={isTen ? "#ffbe2e" : isSix ? "#c64dff" : "#ffffff"} stopOpacity={isTen ? "0.48" : isSix ? "0.42" : "0.24"} />
+          <stop offset="65%" stopColor={isTen ? "#ff3849" : isSix ? "#2fd8ff" : "#3a88ff"} stopOpacity="0.16" />
+          <stop offset="100%" stopColor="#090b10" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={`ring-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#ff4655" />
+          <stop offset="34%" stopColor="#ffcf29" />
+          <stop offset="68%" stopColor="#2de069" />
+          <stop offset="100%" stopColor="#3c9cff" />
+        </linearGradient>
+        <linearGradient id={`txt-${uid}`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ffffff" />
+          <stop offset="72%" stopColor={isTen ? "#ffe782" : isSix ? "#d8f6ff" : "#f4f7ff"} />
+          <stop offset="100%" stopColor={isTen ? "#ffa81b" : isSix ? "#7be3ff" : "#dce5f8"} />
+        </linearGradient>
+      </defs>
+
+      <ellipse cx="50" cy="64" rx="43" ry="52" fill={`url(#aura-${uid})`} />
+
+      {isTen && (
+        <g opacity="0.52" stroke="#ffd859" strokeWidth="1.8" strokeLinecap="round">
+          <line x1="50" y1="10" x2="50" y2="22" />
+          <line x1="20" y1="24" x2="28" y2="33" />
+          <line x1="80" y1="24" x2="72" y2="33" />
+          <line x1="12" y1="54" x2="22" y2="56" />
+          <line x1="88" y1="54" x2="78" y2="56" />
+          <circle cx="22" cy="18" r="2.2" fill="#ffe66d" stroke="none" />
+          <circle cx="80" cy="19" r="2" fill="#ff5b69" stroke="none" />
+          <circle cx="84" cy="86" r="2" fill="#4ce278" stroke="none" />
+        </g>
+      )}
+
+      {isSix && (
+        <g opacity="0.72">
+          <ellipse cx="50" cy="59" rx="37" ry="44" fill="none" stroke={`url(#ring-${uid})`} strokeWidth="2.4" strokeDasharray="7 5" transform="rotate(-16 50 59)" />
+          <circle cx="20" cy="24" r="2.1" fill="#70f0ff" />
+          <circle cx="82" cy="29" r="2" fill="#ff73da" />
+        </g>
+      )}
+
+      {(isSix || isTen) && (
+        <ellipse cx="50" cy="59" rx="34" ry="40" fill="rgba(7, 9, 14, 0.42)" stroke={`url(#ring-${uid})`} strokeWidth={isTen ? "3" : "2"} opacity="0.88" transform="rotate(-18 50 59)" />
+      )}
+
+      {miniCards.map((item, idx) => (
+        <g key={idx} transform={`translate(${item.x} ${item.y}) rotate(${item.rot} 13 19)`}>
+          <rect x="2" y="3" width="26" height="38" rx="4.5" fill="rgba(0,0,0,0.45)" />
+          <rect x="0" y="0" width="26" height="38" rx="4.5" fill={item.fill} stroke="#ffffff" strokeWidth="2.4" />
+          <ellipse cx="13" cy="19" rx="8.5" ry="13.5" fill="none" stroke={item.accent} strokeWidth="1.4" opacity="0.9" transform="rotate(-18 13 19)" />
+          <rect x="4" y="4" width="18" height="7" rx="3" fill="rgba(255,255,255,0.2)" />
+        </g>
+      ))}
+
+      <g transform="translate(50 109)">
+        <text
+          x="1.5"
+          y="3"
+          textAnchor="middle"
+          fill="#05060a"
+          stroke="#05060a"
+          strokeWidth="8.5"
+          paintOrder="stroke"
+          fontFamily="Arial Black, Impact, Arial, sans-serif"
+          fontSize={isTen ? "34" : isSix ? "37" : "35"}
+          fontWeight="900"
+          letterSpacing={isTen ? "-2.6" : "-1.8"}
+        >
+          {label}
+        </text>
+        <text
+          x="0"
+          y="0"
+          textAnchor="middle"
+          fill={`url(#txt-${uid})`}
+          stroke="#0c0f16"
+          strokeWidth="6.2"
+          paintOrder="stroke"
+          fontFamily="Arial Black, Impact, Arial, sans-serif"
+          fontSize={isTen ? "34" : isSix ? "37" : "35"}
+          fontWeight="900"
+          letterSpacing={isTen ? "-2.6" : "-1.8"}
+        >
+          {label}
+        </text>
+        {isSix && <line x1="-2" y1="6.5" x2="17" y2="6.5" stroke="#0c0f16" strokeWidth="4.6" strokeLinecap="round" />}
+        {isSix && <line x1="-2" y1="6.5" x2="17" y2="6.5" stroke="#d8f6ff" strokeWidth="2.2" strokeLinecap="round" />}
+      </g>
+    </svg>
+  );
+}
+
+function SkipAllCenterSvg() {
+  return (
+    <svg className="card-action-svg card-skip-all-svg" viewBox="0 0 100 100" aria-hidden="true">
+      <path
+        d="M74.5 72.1 A33 33 0 1 1 82.9 47.1 L89.8 45.8 L76.2 58.5 L65.0 49.2 L71.9 48.1 A22 22 0 1 0 66.3 64.7 Z"
+        fill="#ffffff"
+        stroke="#13171f"
+        strokeWidth="3.6"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function SkipAllCornerSvg() {
+  return (
+    <svg className="corner-icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M18.2 17.6 A8.4 8.4 0 1 1 20.4 11.3 L22.4 10.9 L18.9 14.3 L15.7 11.7 L17.4 11.5 A5.2 5.2 0 1 0 16.0 15.6 Z"
+        fill="#ffffff"
+        stroke="#13171f"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function AllDropCenterSvg() {
+  const fan = [
+    { x: 43, y: 26, rot: -15 },
+    { x: 52, y: 23, rot: -3 },
+    { x: 61, y: 24, rot: 9 },
+    { x: 70, y: 28, rot: 21 },
+  ];
+  return (
+    <svg className="card-all-drop-svg" viewBox="0 0 100 136" aria-hidden="true">
+      {fan.map((item, idx) => (
+        <g key={idx} transform={`translate(${item.x} ${item.y}) rotate(${item.rot} 9 14)`}>
+          <rect x="1.2" y="1.8" width="18" height="27" rx="3" fill="rgba(0,0,0,0.28)" />
+          <rect x="0" y="0" width="18" height="27" rx="3" fill="#ffffff" stroke="#13171f" strokeWidth="2.3" />
+        </g>
+      ))}
+      <path
+        d="M66 56 C64 67, 56 74, 46 77 L48 82 L37 78 L44 68 L45 73 C53 70, 59 64, 61 55 Z"
+        fill="#13171f"
+        stroke="rgba(255,255,255,0.72)"
+        strokeWidth="1.3"
+        strokeLinejoin="round"
+        paintOrder="stroke"
+      />
+      <g transform="translate(15 71) rotate(-14 15 19)">
+        <rect x="-1.5" y="7.5" width="29" height="36" rx="3.5" fill="#cfd6e2" stroke="#13171f" strokeWidth="2" />
+        <rect x="-0.5" y="5" width="29" height="36" rx="3.5" fill="#dfe5ef" stroke="#13171f" strokeWidth="2" />
+        <rect x="0.8" y="2.5" width="29" height="36" rx="3.5" fill="#eff3f8" stroke="#13171f" strokeWidth="2" />
+        <rect x="2" y="0" width="29" height="36" rx="3.5" fill="#ffffff" stroke="#13171f" strokeWidth="2.4" />
+      </g>
+    </svg>
+  );
+}
+
+function AllDropCornerSvg() {
+  return (
+    <svg className="corner-icon-svg" viewBox="0 0 28 24" aria-hidden="true">
+      <g transform="translate(3 7) rotate(-14 4 7)">
+        <rect width="8" height="12" rx="1.6" fill="#ffffff" stroke="#13171f" strokeWidth="1.4" />
+      </g>
+      <g transform="translate(7.5 6) rotate(-2 4 7)">
+        <rect width="8" height="12" rx="1.6" fill="#ffffff" stroke="#13171f" strokeWidth="1.4" />
+      </g>
+      <g transform="translate(12 6.5) rotate(11 4 7)">
+        <rect width="8" height="12" rx="1.6" fill="#ffffff" stroke="#13171f" strokeWidth="1.4" />
+      </g>
+      <path
+        d="M11 3.6 C18 2.2, 23 6.2, 23.6 12.2 L26 11.4 L22.6 16 L19.4 12 L21.4 12.2 C20.8 7.5, 16.8 4.4, 11 5.2 Z"
+        fill="#13171f"
+        stroke="rgba(255,255,255,0.75)"
+        strokeWidth="0.9"
+        strokeLinejoin="round"
+        paintOrder="stroke"
+      />
+    </svg>
+  );
+}
+
+function WildSpecialArtSvg({ kind }: { kind: "drawPile" }) {
+  const uid = useId().replace(/:/g, "");
+  return (
+    <svg className="card-wild-power-svg" viewBox="0 0 100 140" aria-hidden="true">
+      <defs>
+        <linearGradient id={`sp-ring-${uid}`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#ff4655" />
+          <stop offset="33%" stopColor="#ffd12f" />
+          <stop offset="66%" stopColor="#2cd463" />
+          <stop offset="100%" stopColor="#3594ff" />
+        </linearGradient>
+      </defs>
+      <circle cx="50" cy="60" r="34" fill="rgba(8,10,16,0.75)" stroke={`url(#sp-ring-${uid})`} strokeWidth="5.5" />
+      {kind === "drawPile" && (
+        <g>
+          <rect x="34" y="40" width="22" height="32" rx="4" fill="#1873d8" stroke="#fff" strokeWidth="2.2" transform="rotate(-12 45 56)" />
+          <rect x="44" y="44" width="22" height="32" rx="4" fill="#19a54a" stroke="#fff" strokeWidth="2.2" transform="rotate(10 55 60)" />
+          <text x="50" y="106" textAnchor="middle" fill="#ffffff" stroke="#0c0f16" strokeWidth="5.5" paintOrder="stroke" fontFamily="Arial Black, Arial, sans-serif" fontSize="20" fontWeight="900">PICK</text>
+        </g>
+      )}
+    </svg>
+  );
+}
+
+function ColoredDrawArtSvg({ color, kind }: { color: Exclude<Color, "wild">; kind: "draw2" | "draw4" }) {
+  const palette = COLOR_HEX[color];
+  const cards = kind === "draw4"
+    ? [
+        { x: 21, y: 40, rot: -14 },
+        { x: 33, y: 27, rot: -4 },
+        { x: 46, y: 29, rot: 7 },
+        { x: 54, y: 41, rot: 16 },
+      ]
+    : [
+        { x: 29, y: 38, rot: -11 },
+        { x: 47, y: 28, rot: 11 },
+      ];
+  const numText = kind === "draw4" ? "+4" : "+2";
+  const textFill = color === "yellow" ? "#1f1b15" : "#ffffff";
+  const textStroke = color === "yellow" ? "#fff7cf" : "#0b0d13";
+
+  return (
+    <svg className="card-colored-draw-svg" viewBox="0 0 100 136" aria-hidden="true">
+      {cards.map((item, idx) => (
+        <g key={idx} transform={`translate(${item.x} ${item.y}) rotate(${item.rot} 14 21)`}>
+          <rect x="2" y="3" width="28" height="41" rx="5" fill="rgba(0,0,0,0.34)" />
+          <rect x="0" y="0" width="28" height="41" rx="5" fill={idx % 2 === 0 ? palette.main : palette.light} stroke="#ffffff" strokeWidth="2.8" />
+          <ellipse cx="14" cy="20.5" rx="9" ry="14" fill="none" stroke="rgba(255,255,255,0.68)" strokeWidth="1.5" transform="rotate(-18 14 20.5)" />
+        </g>
+      ))}
+      <text
+        x="50"
+        y="107"
+        textAnchor="middle"
+        fill={textFill}
+        stroke={textStroke}
+        strokeWidth="6.5"
+        paintOrder="stroke"
+        fontFamily="Arial Black, Impact, Arial, sans-serif"
+        fontSize="31"
+        fontWeight="900"
+        letterSpacing="-1.6"
+      >
+        {numText}
+      </text>
+    </svg>
+  );
+}
+
+function CardCenterArt({ card }: { card: Card }) {
+  if (card.kind === "skipAll") {
+    return <SkipAllCenterSvg />;
+  }
+  if (card.kind === "drawAll") {
+    return <AllDropCenterSvg />;
+  }
+  if (card.color === "wild") {
+    if (card.kind === "wild4" || card.kind === "draw6" || card.kind === "draw10") {
+      return <WildPowerCardSvg kind={card.kind} />;
+    }
+    if (card.kind === "drawPile") {
+      return <WildSpecialArtSvg kind={card.kind} />;
+    }
+    return (
+      <span className="wild-oval-wrap">
+        <WildMarkSvg />
+      </span>
+    );
+  }
+  if (card.kind === "skip") {
+    return (
+      <svg className="card-action-svg" viewBox="0 0 80 80" aria-hidden="true">
+        <circle cx="40" cy="40" r="24" fill="none" stroke="currentColor" strokeWidth="8.5" />
+        <line x1="23" y1="57" x2="57" y2="23" stroke="currentColor" strokeWidth="8.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (card.kind === "reverse") {
+    return (
+      <svg className="card-action-svg reverse-svg" viewBox="0 0 90 90" aria-hidden="true">
+        <path d="M22 40 C22 25 36 19 52 24 L52 14 L70 29 L50 40 L52 32 C39 29 31 33 31 41 Z" fill="currentColor" />
+        <path d="M68 50 C68 65 54 71 38 66 L38 76 L20 61 L40 50 L38 58 C51 61 59 57 59 49 Z" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (card.kind === "draw2" || card.kind === "draw4") {
+    return <ColoredDrawArtSvg color={card.color} kind={card.kind} />;
+  }
+  const underline = card.kind === "number" && (card.value === 6 || card.value === 9);
+  return <span className={`card-symbol ${underline ? "underlined" : ""}`}>{cardGlyph(card)}</span>;
+}
+
+function CardCornerBadge({ card, bottom = false }: { card: Card; bottom?: boolean }) {
+  if (card.kind === "wild") {
+    return (
+      <span className={`card-corner corner-wild ${bottom ? "bottom" : ""}`}>
+        <WildMarkSvg className="corner-wild-svg" />
+      </span>
+    );
+  }
+  if (card.kind === "skipAll") {
+    return (
+      <span className={`card-corner corner-icon ${bottom ? "bottom" : ""}`}>
+        <SkipAllCornerSvg />
+      </span>
+    );
+  }
+  if (card.kind === "drawAll") {
+    return (
+      <span className={`card-corner corner-icon corner-all-drop ${bottom ? "bottom" : ""}`}>
+        <AllDropCornerSvg />
+      </span>
+    );
+  }
+  const isDoubleDigit = card.kind === "draw10";
+  return (
+    <span className={`card-corner ${isDoubleDigit ? "corner-wide" : ""} ${bottom ? "bottom" : ""}`}>
+      {cardGlyph(card)}
+    </span>
+  );
+}
+
+function CardView({ card, playable, onClick, small = false }: { card: Card; playable?: boolean; onClick?: () => void; small?: boolean }) {
+  const wild = card.color === "wild";
+  const drawCard = ["draw2", "draw4", "wild4", "draw6", "draw10"].includes(card.kind);
+  const wildDrawCard = wild && drawCard;
+  return (
+    <motion.button
+      whileHover={onClick ? { y: -16, scale: 1.04 } : undefined}
+      whileTap={onClick ? { scale: 0.96 } : undefined}
+      onClick={onClick}
+      tabIndex={onClick ? 0 : -1}
+      aria-hidden={!onClick}
+      className={`uno-card ${card.color} kind-${card.kind} ${wildDrawCard ? "draw-card wild-draw-card" : drawCard ? "colored-draw-card" : ""} ${playable ? "playable" : ""} ${small ? "small" : ""}`}
+      aria-label={`${displayCard(card)} ${card.color} card${playable ? ", playable now" : ""}`}
+    >
+      <CardCornerBadge card={card} />
+      <CardCenterArt card={card} />
+      <CardCornerBadge card={card} bottom />
+    </motion.button>
+  );
+}
+
+function UnoCardBackArt() {
+  return (
+    <svg className="uno-back-art" viewBox="0 0 100 150" aria-hidden="true">
+      <rect width="100" height="150" fill="#090b10" />
+      <ellipse cx="50" cy="75" rx="36" ry="62" fill="none" stroke="rgba(255,255,255,0.22)" strokeWidth="1.6" />
+      <g transform="rotate(-17 50 75)">
+        <ellipse cx="50" cy="75" rx="39" ry="22" fill="#e91b2d" stroke="#ffd832" strokeWidth="4.2" />
+        <ellipse cx="50" cy="75" rx="34.5" ry="18" fill="none" stroke="#fff3a8" strokeWidth="1" opacity=".8" />
+        <text
+          x="50"
+          y="84"
+          textAnchor="middle"
+          fill="#ffe42d"
+          stroke="#920f1b"
+          strokeWidth="2.2"
+          paintOrder="stroke"
+          fontFamily="Arial Black, Impact, Arial, sans-serif"
+          fontSize="24"
+          fontWeight="900"
+          fontStyle="italic"
+          letterSpacing="-1.6"
+        >
+          UNO
+        </text>
+      </g>
+    </svg>
+  );
+}
+
+function CardBack({ className = "", style }: { className?: string; style?: CSSProperties }) {
+  return (
+    <div className={`uno-card-back ${className}`} style={style} aria-hidden="true">
+      <UnoCardBackArt />
+    </div>
+  );
+}
+
+type FanCardStyle = CSSProperties & {
+  "--fan-x"?: string;
+  "--fan-x-mobile"?: string;
+  "--fan-y"?: string;
+  "--fan-y-mobile"?: string;
+  "--fan-angle"?: string;
+  "--fan-angle-mobile"?: string;
+  "--fan-ry"?: string;
+  "--fan-scale"?: string;
+  "--fan-scale-mobile"?: string;
+  zIndex?: number;
+};
+
+function opponentCardTransform(index: number, count: number, seat: number): FanCardStyle {
+  const pos = count <= 1 ? 0 : index / (count - 1) - 0.5;
+  if (seat === 1) {
+    const spread = Math.min(185, Math.max(0, (count - 1) * 30));
+    const mobileSpread = Math.min(110, Math.max(0, (count - 1) * 18));
+    const angleSpan = Math.min(22, Math.max(8, (count - 1) * 3.4));
+    const arch = Math.pow(Math.abs(pos) * 2, 1.8) * 10;
+    const mobileArch = Math.pow(Math.abs(pos) * 2, 1.8) * 5;
+    return {
+      "--fan-x": `${pos * spread}px`,
+      "--fan-x-mobile": `${pos * mobileSpread}px`,
+      "--fan-y": `${arch}px`,
+      "--fan-y-mobile": `${mobileArch}px`,
+      "--fan-angle": `${pos * angleSpan}deg`,
+      "--fan-angle-mobile": `${pos * angleSpan * 0.85}deg`,
+      zIndex: index + 1,
+    };
+  }
+  const spread = Math.min(276, Math.max(0, (count - 1) * 42));
+  const mobileSpread = Math.min(126, Math.max(0, (count - 1) * 20));
+  const arch = Math.pow(Math.abs(pos) * 2, 1.8) * 15;
+  const mobileArch = Math.pow(Math.abs(pos) * 2, 1.8) * 7;
+  const angleSpan = Math.min(24, Math.max(6, (count - 1) * 3.8));
+  return {
+    "--fan-x": `${(pos * spread).toFixed(1)}px`,
+    "--fan-x-mobile": `${(pos * mobileSpread).toFixed(1)}px`,
+    "--fan-y": `${arch.toFixed(1)}px`,
+    "--fan-y-mobile": `${mobileArch.toFixed(1)}px`,
+    "--fan-angle": `${(pos * angleSpan).toFixed(1)}deg`,
+    "--fan-angle-mobile": `${(pos * angleSpan * 0.8).toFixed(1)}deg`,
+    zIndex: index + 1,
+  };
+}
+
+type SeatedOpponent = { player: UnoPlayer; seat: 1 | 2 | 3 };
+
+function getOpponentSeats(players: UnoPlayer[], profileId: string): SeatedOpponent[] {
+  const playerCount = players.length;
+  const localIndex = players.findIndex((player) => player.id === profileId);
+  if (localIndex < 0) throw new Error("The local player is missing from the game.");
+  if (playerCount < 2 || playerCount > 4) throw new Error(`Cannot seat a ${playerCount}-player game.`);
+
+  // Clockwise from the local seat: left (2), opposite (1), then right (3).
+  return players.flatMap((player, index) => {
+    const offset = (index - localIndex + playerCount) % playerCount;
+    if (offset === 0) return [];
+
+    let seat: 1 | 2 | 3;
+    if (playerCount === 2) seat = 1;
+    else if (playerCount === 3) seat = offset === 1 ? 2 : 3;
+    else if (offset === 1) seat = 2;
+    else if (offset === 2) seat = 1;
+    else seat = 3;
+
+    return [{ player, seat }];
+  });
+}
+
+function Brand({ compact = false }: { compact?: boolean }) {
+  return <div className={`brand ${compact ? "compact" : ""}`}><span className="brand-mark"><span>U</span><span>N</span><span>O</span></span><span className="brand-name">UNO <em>ARENA</em></span></div>;
+}
+
+function TurnTimerFrame({ turnKey, durationSec }: { turnKey: string; durationSec: number }) {
+  return (
+    <div className="turn-timer-wrap" aria-hidden="true">
+      <svg key={turnKey} className="turn-timer-svg" viewBox="0 0 100 100">
+        <defs>
+          <linearGradient id="turn-gold-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="#fff799" />
+            <stop offset="50%" stopColor="#ffdd33" />
+            <stop offset="100%" stopColor="#ff9f1c" />
+          </linearGradient>
+        </defs>
+        <rect className="turn-timer-track" x="4" y="4" width="92" height="92" rx="22" pathLength={100} />
+        <rect
+          className="turn-timer-progress"
+          x="4"
+          y="4"
+          width="92"
+          height="92"
+          rx="22"
+          pathLength={100}
+          style={{ animationDuration: `${durationSec}s` }}
+        />
+      </svg>
+      <span className="turn-sparkle s1" />
+      <span className="turn-sparkle s2" />
+    </div>
+  );
+}
+
+function PlayerPill({
+  profile,
+  active = false,
+  turnKey = "",
+  turnDurationSec = TURN_TIMEOUT_MS / 1000,
+  count,
+  saidUno = false,
+  host = false,
+  connected = true,
+  eliminated = false,
+  placement,
+  className = "",
+}: {
+  profile: Profile;
+  active?: boolean;
+  turnKey?: string;
+  turnDurationSec?: number;
+  count?: number;
+  saidUno?: boolean;
+  host?: boolean;
+  connected?: boolean;
+  eliminated?: boolean;
+  placement?: number;
+  className?: string;
+}) {
+  return (
+    <div
+      className={`game-player-pill ${active && !eliminated ? "active" : ""} ${eliminated ? "eliminated" : ""} ${className}`}
+      title={
+        eliminated
+          ? `${profile.name} (Out · #${placement ?? "Last"})`
+          : count !== undefined
+            ? `${profile.name} (${count} cards)`
+            : profile.name
+      }
+    >
+      <div className="game-avatar-shell">
+        {active && !eliminated && <TurnTimerFrame turnKey={turnKey} durationSec={turnDurationSec} />}
+        <div className="game-avatar">{profile.avatar}</div>
+        {saidUno && !eliminated && <span className="uno-shout-badge">UNO!</span>}
+        {eliminated && <span className="uno-out-badge">{placement ? `#${placement} LAST` : "OUT"}</span>}
+        {!connected && <span className="offline-dot" />}
+      </div>
+      <div className="game-player-copy">
+        <strong>{profile.name}</strong>
+        {host && <Crown size={12} className="gold" />}
+      </div>
+    </div>
+  );
+}
+
+function buildTaperedArcArrow(
+  cx: number,
+  cy: number,
+  radius: number,
+  startDeg: number,
+  sweepDeg: number,
+  headLenDeg: number,
+  clockwise: boolean,
+) {
+  const dir = clockwise ? 1 : -1;
+  const steps = 32;
+  const outerPts: string[] = [];
+  const innerPts: string[] = [];
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const rad = ((startDeg + dir * sweepDeg * t) * Math.PI) / 180;
+    const halfW = 0.6 + 8.8 * Math.pow(t, 1.35);
+    const ox = cx + (radius + halfW) * Math.cos(rad);
+    const oy = cy + (radius + halfW) * Math.sin(rad);
+    const ix = cx + (radius - halfW) * Math.cos(rad);
+    const iy = cy + (radius - halfW) * Math.sin(rad);
+    outerPts.push(`${i === 0 ? "M" : "L"}${ox.toFixed(2)} ${oy.toFixed(2)}`);
+    innerPts.unshift(`L${ix.toFixed(2)} ${iy.toFixed(2)}`);
+  }
+
+  const startRad = (startDeg * Math.PI) / 180;
+  const barbRad = ((startDeg + dir * (sweepDeg - 3.5)) * Math.PI) / 180;
+  const tipRad = ((startDeg + dir * (sweepDeg + headLenDeg)) * Math.PI) / 180;
+  const outerBarbX = cx + (radius + 21) * Math.cos(barbRad);
+  const outerBarbY = cy + (radius + 21) * Math.sin(barbRad);
+  const tipX = cx + radius * Math.cos(tipRad);
+  const tipY = cy + radius * Math.sin(tipRad);
+  const innerBarbX = cx + (radius - 21) * Math.cos(barbRad);
+  const innerBarbY = cy + (radius - 21) * Math.sin(barbRad);
+
+  return {
+    d: [
+      ...outerPts,
+      `L${outerBarbX.toFixed(2)} ${outerBarbY.toFixed(2)}`,
+      `L${tipX.toFixed(2)} ${tipY.toFixed(2)}`,
+      `L${innerBarbX.toFixed(2)} ${innerBarbY.toFixed(2)}`,
+      ...innerPts,
+      "Z",
+    ].join(" "),
+    x1: cx + radius * Math.cos(startRad),
+    y1: cy + radius * Math.sin(startRad),
+    x2: tipX,
+    y2: tipY,
+  };
+}
+
+function DirectionOrbit({ direction, color }: { direction: GameState["direction"]; color: Color }) {
+  const rotation = useMotionValue(0);
+  const targetDirection = useMotionValue<number>(direction);
+  const smoothDirection = useSpring(targetDirection, { stiffness: 120, damping: 24, mass: 0.55 });
+  const [reversePulse, setReversePulse] = useState(false);
+  const prevDirectionRef = useRef(direction);
+
+  useEffect(() => {
+    targetDirection.set(direction);
+    if (prevDirectionRef.current !== direction) {
+      prevDirectionRef.current = direction;
+      setReversePulse(true);
+      const timer = window.setTimeout(() => setReversePulse(false), 680);
+      return () => window.clearTimeout(timer);
+    }
+  }, [direction, targetDirection]);
+
+  const updateRotation = useCallback((_time: number, delta: number) => {
+    const frameDelta = Math.min(delta, 50);
+    rotation.set((rotation.get() + smoothDirection.get() * frameDelta * 360 / 13500 + 360) % 360);
+  }, [rotation, smoothDirection]);
+
+  useAnimationFrame(updateRotation);
+
+  const cwArrows = useMemo(() => [
+    buildTaperedArcArrow(150, 150, 126, -78, 108, 22, true),
+    buildTaperedArcArrow(150, 150, 126, 102, 108, 22, true),
+  ], []);
+
+  const ccwArrows = useMemo(() => [
+    buildTaperedArcArrow(150, 150, 126, 258, 108, 22, false),
+    buildTaperedArcArrow(150, 150, 126, 78, 108, 22, false),
+  ], []);
+
+  const isClockwise = direction === 1;
+  const activeArrows = isClockwise ? cwArrows : ccwArrows;
+
+  return (
+    <div className={`direction-orbit-position ${reversePulse ? "reversing" : ""}`}>
+      <motion.svg
+        className={`direction-orbit color-${color} ${isClockwise ? "clockwise" : "counterclockwise"}`}
+        style={{ rotate: rotation }}
+        viewBox="0 0 300 300"
+        role="img"
+        aria-label={`${isClockwise ? "Clockwise" : "Counterclockwise"} direction of play`}
+      >
+        <defs>
+          <linearGradient id="dir-grad-1" x1={activeArrows[0].x1} y1={activeArrows[0].y1} x2={activeArrows[0].x2} y2={activeArrows[0].y2} gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--orbit-tail)" stopOpacity="0.24" />
+            <stop offset="45%" stopColor="var(--orbit-mid)" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="var(--orbit-head)" stopOpacity="1" />
+          </linearGradient>
+          <linearGradient id="dir-grad-2" x1={activeArrows[1].x1} y1={activeArrows[1].y1} x2={activeArrows[1].x2} y2={activeArrows[1].y2} gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="var(--orbit-tail)" stopOpacity="0.24" />
+            <stop offset="45%" stopColor="var(--orbit-mid)" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="var(--orbit-head)" stopOpacity="1" />
+          </linearGradient>
+        </defs>
+        <g className="direction-arrows-active">
+          <path className="direction-tapered-arrow" d={activeArrows[0].d} fill="url(#dir-grad-1)" />
+          <path className="direction-tapered-arrow" d={activeArrows[1].d} fill="url(#dir-grad-2)" />
+        </g>
+        <g className="direction-sparkles">
+          <path className="orbit-star star-1" d="M266 102 L268 108 L274 110 L268 112 L266 118 L264 112 L258 110 L264 108 Z" />
+          <path className="orbit-star star-2" d="M248 202 L250 207 L255 209 L250 211 L248 216 L246 211 L241 209 L246 207 Z" />
+          <path className="orbit-star star-3" d="M34 198 L36 192 L42 190 L36 188 L34 182 L32 188 L26 190 L32 192 Z" />
+          <path className="orbit-star star-4" d="M52 98 L54 93 L59 91 L54 89 L52 84 L50 89 L45 91 L50 93 Z" />
+        </g>
+      </motion.svg>
+    </div>
+  );
+}
+
+export default function Home() {
+  const [view, setView] = useState<View>("home");
+  // Keep the first render identical on the server and browser. The saved guest
+  // profile is restored in an effect after hydration to avoid a mismatch.
+  const [profile, setProfile] = useState<Profile>({ id: "guest", name: "Player One", avatar: avatars[0] });
+  const [profileReady, setProfileReady] = useState(false);
+  const [draftName, setDraftName] = useState(profile.name);
+  const [selectedAvatar, setSelectedAvatar] = useState(profile.avatar);
+  const [room, setRoom] = useState(roomCode);
+  const [roomId, setRoomId] = useState<string | null>(null);
+  const [roomHostId, setRoomHostId] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const sessionVersionRef = useRef(0);
+  const [joinCode, setJoinCode] = useState("");
+  const [maxPlayers, setMaxPlayers] = useState(4);
+  const [startingCards, setStartingCards] = useState(7);
+  const [roomRules, setRoomRules] = useState<HouseRules>({ ...DEFAULT_RULES });
+  const [teamMode, setTeamMode] = useState(false);
+  const [roundStartedAt, setRoundStartedAt] = useState<number | null>(null);
+  const [copied, setCopied] = useState("");
+  const [players, setPlayers] = useState<RoomPlayer[]>([]);
+  const [game, setGame] = useState<GameState | null>(null);
+  const gameRef = useRef<GameState | null>(null);
+  const [selectedCard, setSelectedCard] = useState<Card | null>(null);
+  const [cardFlight, setCardFlight] = useState<CardFlight | null>(null);
+  const [drawFlights, setDrawFlights] = useState<CardFlight[]>([]);
+  const flightIdRef = useRef(0);
+  const [dealPhase, setDealPhase] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [muted, setMuted] = useState(false);
+
+  const commitGame = (next: GameState) => {
+    gameRef.current = next;
+    setGame(next);
+  };
+
+  useEffect(() => {
+    const savedProfile = initialProfile();
+    setProfile(savedProfile);
+    localStorage.setItem("uno-arena-profile", JSON.stringify(savedProfile));
+    setProfileReady(true);
+    const sharedRoom = new URLSearchParams(window.location.search).get("room")?.toUpperCase();
+    if (sharedRoom && /^[A-Z0-9]{6}$/.test(sharedRoom)) {
+      setJoinCode(sharedRoom);
+      setView("join");
+    }
+  }, []);
+  useEffect(() => {
+    if (view !== "lobby" || !roomId || !supabase) return;
+    let active = true;
+    const refreshPlayers = async () => {
+      try {
+        const current = await fetchRoomPlayers(roomId, roomHostId || "");
+        if (active) setPlayers(current);
+      } catch (error) {
+        if (active) setNotice(error instanceof Error ? error.message : "Could not refresh the room.");
+      }
+    };
+    const channel = supabase.channel("room-lobby-" + roomId)
+      .on("postgres_changes", { event: "*", schema: "public", table: "room_players", filter: "room_id=eq." + roomId }, () => { void refreshPlayers(); })
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, () => { void syncOnlineGame(); })
+      .subscribe((status) => { if (status === "SUBSCRIBED") void refreshPlayers(); });
+    void refreshPlayers();
+    return () => { active = false; void supabase?.removeChannel(channel); };
+  }, [view, roomId, roomHostId]);
+  useEffect(() => {
+    if (view !== "game" || !roomId || !sessionId || !supabase) return;
+    const channel = supabase.channel("room-game-" + roomId)
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, (payload) => {
+        const changed = payload.new as { id?: string; version?: number };
+        if (changed.id !== sessionId || typeof changed.version !== "number" || changed.version <= sessionVersionRef.current) return;
+        void syncOnlineGame();
+      })
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, () => { void syncOnlineGame(); })
+      .subscribe((status) => { if (status === "SUBSCRIBED") void syncOnlineGame(); });
+    return () => { void supabase?.removeChannel(channel); };
+  }, [view, roomId, sessionId]);
+  useEffect(() => { if (profileReady) localStorage.setItem("uno-arena-profile", JSON.stringify(profile)); }, [profile, profileReady]);
+  useEffect(() => { if (profileReady) { setDraftName(profile.name); setSelectedAvatar(profile.avatar); } }, [profile.id, profileReady]);
+  useEffect(() => { if (notice) { const timer = setTimeout(() => setNotice(""), 2600); return () => clearTimeout(timer); } }, [notice]);
+  useEffect(() => { if (typeof window !== "undefined") window.scrollTo(0, 0); }, [view]);
+
+  const saveProfile = () => {
+    const name = draftName.trim() || "Player One";
+    setProfile({ ...profile, name, avatar: selectedAvatar });
+    setNotice(`Welcome to the arena, ${name}.`);
+  };
+
+  const createRoom = () => {
+    if (!supabase) {
+      setRoomId(null);
+      setRoomHostId(profile.id);
+      setSessionId(null);
+      setRoom(roomCode());
+      setPlayers(
+        practicePlayers.slice(0, Math.min(maxPlayers, 4)).map((player, index) => ({
+          ...player,
+          ready: true,
+          host: index === 0,
+          connected: true,
+        })),
+      );
+      setView("lobby");
+      return;
+    }
+    void (async () => {
+      try {
+        const identity = await ensureOnlineProfile(profile);
+        const { data, error } = await supabase!.rpc("create_room", {
+          room_max_players: maxPlayers,
+          room_starting_cards: startingCards,
+          room_rules: roomRules,
+          room_team_mode: teamMode,
+        });
+        if (error || !data) throw error || new Error("Supabase did not create the room.");
+        const created = (Array.isArray(data) ? data[0] : data) as { id: string; code: string; host_id: string };
+        setProfile(identity);
+        sessionVersionRef.current = 0;
+        setRoomId(created.id);
+        setRoomHostId(created.host_id);
+        setRoom(created.code);
+        setSessionId(null);
+        setPlayers(await fetchRoomPlayers(created.id, created.host_id));
+        setView("lobby");
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Could not create the room.");
+      }
+    })();
+  };
+
+  const joinRoom = () => {
+    const code = joinCode.trim().toUpperCase();
+    if (code.length !== 6) { setNotice("Enter a six-character room code."); return; }
+    void (async () => {
+      try {
+        const identity = await ensureOnlineProfile(profile);
+        const { data, error } = await supabase!.rpc("join_room", { room_code: code });
+        if (error || !data) throw error || new Error("No room was returned.");
+        const joined = (Array.isArray(data) ? data[0] : data) as { id: string; code: string; host_id: string; max_players: number; starting_cards: number; house_rules: HouseRules; team_mode: boolean };
+        setProfile(identity);
+        sessionVersionRef.current = 0;
+        setRoomId(joined.id);
+        setRoomHostId(joined.host_id);
+        setRoom(joined.code);
+        setMaxPlayers(joined.max_players);
+        setStartingCards(joined.starting_cards);
+        setRoomRules({ ...DEFAULT_RULES, ...(joined.house_rules || {}) });
+        setTeamMode(joined.team_mode);
+        setSessionId(null);
+        setPlayers(await fetchRoomPlayers(joined.id, joined.host_id));
+        setView("lobby");
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Could not join that room.");
+      }
+    })();
+  };
+
+  const practicePlayers = useMemo((): Omit<UnoPlayer, "hand" | "saidUno">[] => [
+    { id: profile.id, name: profile.name, avatar: profile.avatar },
+    { id: "nova", name: "Nova", avatar: avatars[1] },
+    { id: "pixel", name: "Pixel", avatar: avatars[2] },
+    { id: "rally", name: "Rally", avatar: avatars[7] },
+  ], [profile]);
+
+  const animateInitialDeal = (initial: GameState) => {
+    const flights: CardFlight[] = [];
+    const rounds = Math.min(4, Math.max(1, ...initial.players.map((p) => p.hand.length)));
+    let step = 0;
+    for (let r = 0; r < rounds; r++) {
+      for (const player of initial.players) {
+        const card = player.hand[r];
+        if (!card) continue;
+        flights.push({
+          card,
+          id: ++flightIdRef.current,
+          kind: "deal",
+          targetId: player.id,
+          delay: (step * 55) / 1000,
+        });
+        step++;
+      }
+    }
+    if (flights.length === 0) return;
+    setDrawFlights(flights);
+    const ids = new Set(flights.map((f) => f.id));
+    window.setTimeout(() => {
+      setDrawFlights((current) => current.filter((flight) => !ids.has(flight.id)));
+    }, step * 55 + 850);
+  };
+
+  const startRound = () => {
+    if (roomId) {
+      void (async () => {
+        try {
+          const result = await onlineRequest<OnlineSnapshot>("/api/game/start", { roomId });
+          sessionVersionRef.current = result.version;
+          setSessionId(result.sessionId);
+          gameRef.current = result.state;
+          setGame(result.state);
+          setSelectedCard(null);
+          setCardFlight(null);
+          setDrawFlights([]);
+          setRoundStartedAt(Date.now());
+          setDealPhase(false);
+          setView("game");
+        } catch (error) {
+          setNotice(error instanceof Error ? error.message : "Could not start the online game.");
+        }
+      })();
+      return;
+    }
+    const selectedPlayers = practicePlayers.slice(0, Math.min(maxPlayers, 4));
+    const roundPlayers = teamMode && selectedPlayers.length === 4
+      ? selectedPlayers.slice(0, 1).concat(selectedPlayers.slice(2, 3), selectedPlayers.slice(1, 2), selectedPlayers.slice(3, 4))
+      : selectedPlayers;
+    const initial = startGame(roundPlayers, startingCards, roomRules);
+    commitGame(initial);
+    setSelectedCard(null);
+    setCardFlight(null);
+    setDrawFlights([]);
+    setRoundStartedAt(Date.now());
+    setDealPhase(true);
+    animateInitialDeal(initial);
+    window.setTimeout(() => setDealPhase(false), 1450);
+    setView("game");
+  };
+
+  const animateCard = (card: Card, kind: CardFlight["kind"], sourceId?: string) => {
+    const flight = { card, id: ++flightIdRef.current, kind, sourceId };
+    setCardFlight(flight);
+    const duration = kind === "win" ? 690 : 540;
+    window.setTimeout(() => setCardFlight((current) => current?.id === flight.id ? null : current), duration);
+  };
+
+  const animateAddedCards = (before: GameState, after: GameState, initialDelay = 0) => {
+    const flights: CardFlight[] = [];
+    let delay = initialDelay;
+    for (const player of after.players) {
+      if (roomId && player.id !== profile.id) continue;
+      const previousCards = new Set(before.players.find((item) => item.id === player.id)?.hand.map((card) => card.id) ?? []);
+      const addedCards = player.hand.filter((card) => !previousCards.has(card.id));
+      addedCards.forEach((card, index) => {
+        flights.push({
+          card,
+          id: ++flightIdRef.current,
+          kind: "draw",
+          targetId: player.id,
+          delay: (delay + index * 110) / 1000,
+        });
+      });
+      delay += addedCards.length * 110;
+    }
+    if (flights.length === 0) return;
+    setDrawFlights((current) => [...current, ...flights]);
+    const ids = new Set(flights.map((flight) => flight.id));
+    window.setTimeout(() => {
+      setDrawFlights((current) => current.filter((flight) => !ids.has(flight.id)));
+    }, delay + 800);
+  };
+
+  const handleDraw = () => {
+    const current = gameRef.current;
+    if (!current || !canDraw(current, profile.id)) return;
+    if (roomId && sessionId) {
+      void submitOnlineAction("draw");
+      return;
+    }
+    const nextGame = drawCards(current, 1, profile.id);
+    animateAddedCards(current, nextGame);
+    commitGame(nextGame);
+  };
+
+  useEffect(() => {
+    if (roomId || !game || dealPhase || game.status !== "playing" || activePlayer(game).id === profile.id) return;
+    const timer = setTimeout(() => {
+      const current = gameRef.current;
+      if (!current || current.status !== "playing" || activePlayer(current).id === profile.id) return;
+      const bot = activePlayer(current);
+      if (canDeclareUno(current, bot.id)) {
+        commitGame(declareUno(current, bot.id));
+        return;
+      }
+      if (current.pendingColorSelection?.playerId === bot.id) {
+        const colored = chooseGameColor(current, bot.id, colors[Math.floor(Math.random() * colors.length)].key);
+        animateAddedCards(current, colored);
+        commitGame(colored);
+        return;
+      }
+      const playable = bot.hand.find((card) => canPlay(card, current, bot.id));
+      if (playable) {
+        const result = playCard(current, playable.id, undefined, bot.id);
+        if (result.state) {
+          animateCard(playable, result.state.status === "won" ? "win" : "play", bot.id);
+          animateAddedCards(current, result.state, 180);
+          commitGame(result.state);
+          if (result.state.pendingColorSelection?.playerId === bot.id) {
+            const colorPendingState = result.state;
+            window.setTimeout(() => {
+              const pending = gameRef.current;
+              if (pending === colorPendingState && pending.pendingColorSelection?.playerId === bot.id) {
+                const colored = chooseGameColor(pending, bot.id, colors[Math.floor(Math.random() * colors.length)].key);
+                animateAddedCards(pending, colored);
+                commitGame(colored);
+              }
+            }, 450);
+          }
+        }
+      } else {
+        const next = drawCards(current, 1, bot.id);
+        animateAddedCards(current, next);
+        commitGame(next);
+      }
+    }, 1150);
+    return () => clearTimeout(timer);
+  }, [game, profile.id, dealPhase, roomId]);
+
+  const copy = async (value: string, label: string) => { await navigator.clipboard?.writeText(value); setCopied(label); setTimeout(() => setCopied(""), 1600); };
+
+  const handlePlay = (card: Card) => {
+    const current = gameRef.current;
+    if (!current || activePlayer(current).id !== profile.id) return;
+    if (roomId && sessionId) {
+      void submitOnlineAction("play", { cardId: card.id }, card);
+      return;
+    }
+    const result = playCard(current, card.id, undefined, profile.id);
+    if (result.state) {
+      animateCard(card, result.state.status === "won" ? "win" : "play", profile.id);
+      animateAddedCards(current, result.state, 180);
+      commitGame(result.state);
+      setSelectedCard(result.state.pendingColorSelection?.playerId === profile.id ? card : null);
+    } else setNotice(result.error || "That move is not available.");
+  };
+
+  const chooseColor = (color: Exclude<Color, "wild">) => {
+    const current = gameRef.current;
+    if (!current) return;
+    if (roomId && sessionId) {
+      void submitOnlineAction("choose_color", { color });
+      setSelectedCard(null);
+      return;
+    }
+    const next = chooseGameColor(current, profile.id, color);
+    if (next !== current) {
+      animateAddedCards(current, next);
+      commitGame(next);
+    }
+    setSelectedCard(null);
+  };
+
+  const handleEndTurn = () => {
+    const current = gameRef.current;
+    if (!current) return;
+    if (roomId && sessionId) { void submitOnlineAction("end_turn"); return; }
+    commitGame(endTurn(current, profile.id));
+  };
+
+  const handleTimeout = () => {
+    const current = gameRef.current;
+    if (!current || current.status !== "playing") return;
+    if (roomId && sessionId) { void submitOnlineAction("timeout"); return; }
+    const currentPlayer = activePlayer(current);
+    if (current.pendingColorSelection?.playerId === currentPlayer.id) {
+      const colored = chooseGameColor(current, currentPlayer.id, colors[Math.floor(Math.random() * colors.length)].key);
+      setSelectedCard(null);
+      animateAddedCards(current, colored);
+      commitGame(colored);
+      return;
+    }
+    const nextGame = timeoutTurn(current, currentPlayer.id);
+    if (nextGame.playedHistory.length > current.playedHistory.length) {
+      const autoPlayedCard = nextGame.playedHistory[nextGame.playedHistory.length - 1];
+      animateCard(autoPlayedCard, nextGame.status === "won" ? "win" : "play", currentPlayer.id);
+      animateAddedCards(current, nextGame, 180);
+    } else {
+      animateAddedCards(current, nextGame);
+    }
+    commitGame(nextGame);
+  };
+
+  const submitOnlineAction = async (
+    action: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout",
+    extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
+    playedCard?: Card,
+  ) => {
+    if (!sessionId || !gameRef.current) return;
+    const before = gameRef.current;
+    try {
+      const result = await onlineRequest<OnlineSnapshot>("/api/game/action", {
+        sessionId,
+        version: sessionVersionRef.current,
+        action,
+        ...extra,
+      });
+      sessionVersionRef.current = result.version;
+      setSessionId(result.sessionId);
+      if (playedCard) animateCard(playedCard, result.state.status === "won" ? "win" : "play", profile.id);
+      animateAddedCards(before, result.state, playedCard ? 180 : 0);
+      gameRef.current = result.state;
+      setGame(result.state);
+      if (action === "play") setSelectedCard(result.state.pendingColorSelection?.playerId === profile.id ? playedCard || null : null);
+      if (action === "choose_color") setSelectedCard(null);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Your move could not be sent.");
+      const message = error instanceof Error ? error.message : "";
+      if (message.includes("changed") || message.includes("already submitted")) void syncOnlineGame();
+    }
+  };
+
+  const syncOnlineGame = async () => {
+    if (!roomId) return;
+    try {
+      const result = await onlineRequest<OnlineSnapshot | { state: null }>("/api/game/state?roomId=" + encodeURIComponent(roomId));
+      if (!result.state) return;
+      const snapshot = result as OnlineSnapshot;
+      const isNewSession = snapshot.sessionId !== sessionId;
+      if (isNewSession) sessionVersionRef.current = -1;
+      if (snapshot.version < sessionVersionRef.current) return;
+      sessionVersionRef.current = snapshot.version;
+      setSessionId(snapshot.sessionId);
+      gameRef.current = snapshot.state;
+      setGame(snapshot.state);
+      if (isNewSession) setRoundStartedAt(Date.now());
+      else setRoundStartedAt((current) => current ?? Date.now());
+      setDealPhase(false);
+      setView("game");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not sync the online game.");
+    }
+  };
+
+  const handleUno = () => {
+    if (roomId && sessionId) { void submitOnlineAction("declare_uno"); return; }
+    const current = gameRef.current;
+    if (current) commitGame(declareUno(current, profile.id));
+  };
+
+  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={() => setView("home")} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} />;
+
+  return <main className={`shell ${view}-view`}>
+    <div className="noise" />
+    <div className="home-ambient-orbs" aria-hidden="true">
+      <span className="home-orb orb-a" />
+      <span className="home-orb orb-b" />
+      <span className="home-orb orb-c" />
+    </div>
+    <nav className="topbar"><Brand /><div className="nav-links"><button onClick={() => setView("home")}>Home</button><button onClick={() => { const el = document.getElementById("rules"); if (el) el.scrollIntoView({ behavior: "smooth" }); else setNotice("Match color, number, or symbol. Play Wilds to call colors, and hit UNO at 1 card!"); }}>How to play</button><button className="icon-button" onClick={() => setMuted(!muted)} aria-label="Toggle sound">{muted ? <Volume2 size={18} /> : <Mic size={18} />}</button><div className="nav-profile"><span>{profile.avatar}</span><strong>{profile.name}</strong></div></div><button className="menu-button"><Menu size={22} /></button></nav>
+    {view === "home" && <HomeView profile={profile} setView={setView} setDraftName={setDraftName} draftName={draftName} selectedAvatar={selectedAvatar} setSelectedAvatar={setSelectedAvatar} saveProfile={saveProfile} />}
+    {view === "create" && <CreateRoomView room={room} copiedRoom={copied === "room"} onCopyRoom={() => copy(room, "room")} onRefreshRoom={() => setRoom(roomCode())} maxPlayers={maxPlayers} setMaxPlayers={setMaxPlayers} startingCards={startingCards} setStartingCards={setStartingCards} roomRules={roomRules} setRoomRules={setRoomRules} teamMode={teamMode} setTeamMode={setTeamMode} onBack={() => setView("home")} onCreate={createRoom} />}
+    {view === "join" && <JoinView code={joinCode} setCode={setJoinCode} onBack={() => setView("home")} onJoin={joinRoom} onPasteError={() => setNotice("Clipboard unavailable \u2014 type the 6-character code directly.")} />}
+    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={() => setView("home")} onStart={startRound} />}
+    <AnimatePresence>{notice && <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }} className="toast">{notice}</motion.div>}</AnimatePresence>
+  </main>;
+}
+
+const HOME_SHOWCASE_CARDS = [
+  { kind: "wild4" as const, corner: "+4", kicker: "WILD" },
+  { kind: "draw6" as const, corner: "+6", kicker: "WILD" },
+  { kind: "draw10" as const, corner: "+10", kicker: "WILD" },
+  { kind: "wild" as const, corner: "W", kicker: "WILD" },
+];
+
+function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, setSelectedAvatar, saveProfile }: { profile: Profile; setView: (v: View) => void; setDraftName: (v: string) => void; draftName: string; selectedAvatar: string; setSelectedAvatar: (v: string) => void; saveProfile: () => void }) {
+  const [showcaseIdx, setShowcaseIdx] = useState(0);
+  const [justSaved, setJustSaved] = useState(false);
+  const saveTimerRef = useRef<number | null>(null);
+
+  const stageX = useMotionValue(0);
+  const stageY = useMotionValue(0);
+  const springX = useSpring(stageX, { stiffness: 120, damping: 18 });
+  const springY = useSpring(stageY, { stiffness: 120, damping: 18 });
+
+  const backX = useTransform(springX, [-1, 1], [-12, 12]);
+  const backY = useTransform(springY, [-1, 1], [-9, 9]);
+  const frontX = useTransform(springX, [-1, 1], [-22, 22]);
+  const frontY = useTransform(springY, [-1, 1], [-16, 16]);
+  const sideX = useTransform(springX, [-1, 1], [-15, 15]);
+  const sideY = useTransform(springY, [-1, 1], [-11, 11]);
+  const chipTopX = useTransform(springX, [-1, 1], [-9, 9]);
+  const chipBottomX = useTransform(springX, [-1, 1], [10, -10]);
+
+  useEffect(() => () => {
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+  }, []);
+
+  const handleSave = () => {
+    saveProfile();
+    setJustSaved(true);
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => setJustSaved(false), 1500);
+  };
+
+  const handleStageMove = (event: MouseEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const nx = ((event.clientX - rect.left) / rect.width - 0.5) * 2;
+    const ny = ((event.clientY - rect.top) / rect.height - 0.5) * 2;
+    stageX.set(Math.max(-1, Math.min(1, nx)));
+    stageY.set(Math.max(-1, Math.min(1, ny)));
+  };
+
+  const handleStageLeave = () => {
+    stageX.set(0);
+    stageY.set(0);
+  };
+
+  const spotlight = HOME_SHOWCASE_CARDS[showcaseIdx];
+
+  return <section className="home-compact">
+    <motion.div
+      className="home-compact-header"
+      initial={{ opacity: 0, y: -14 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
+    >
+      <div className="home-kicker"><span className="live-dot" /> PRIVATE TABLE <span>{"\u00b7"}</span> READY TO PLAY</div>
+      <motion.div
+        key={`${profile.avatar}-${profile.name}`}
+        className="home-user"
+        initial={{ scale: 0.94, opacity: 0.8 }}
+        animate={{ scale: 1, opacity: 1 }}
+        transition={{ type: "spring", stiffness: 320, damping: 20 }}
+      >
+        <span className="home-user-avatar">{profile.avatar}</span>
+        <span><strong>{profile.name}</strong><small>YOUR PROFILE</small></span>
+      </motion.div>
+    </motion.div>
+
+    <div className="home-compact-main">
+      <div className="home-compact-copy">
+        <motion.span
+          className="eyebrow"
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.38, delay: 0.05 }}
+        >
+          <span className="eyebrow-dot" /> UNO ARENA
+        </motion.span>
+        <motion.h1
+          initial={{ opacity: 0, y: 18 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.46, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
+        >
+          Play together.<br /><span className="hero-accent-shimmer">Win together.</span>
+        </motion.h1>
+        <motion.p
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.42, delay: 0.17 }}
+        >
+          Start a private table or join your friends with a room code. Pick your rules, deal the cards, and play without leaving this screen.
+        </motion.p>
+        <motion.div
+          className="home-compact-actions"
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.42, delay: 0.23 }}
+        >
+          <motion.button
+            className="primary-button home-action-primary"
+            whileHover={{ y: -3, scale: 1.025 }}
+            whileTap={{ scale: 0.97 }}
+            transition={{ type: "spring", stiffness: 380, damping: 22 }}
+            onClick={() => setView("create")}
+          >
+            <Flame size={18} fill="currentColor" /> Create room <ChevronRight size={18} />
+          </motion.button>
+          <motion.button
+            className="secondary-button home-action-secondary"
+            whileHover={{ y: -2, scale: 1.02 }}
+            whileTap={{ scale: 0.97 }}
+            transition={{ type: "spring", stiffness: 380, damping: 22 }}
+            onClick={() => setView("join")}
+          >
+            <Link2 size={17} /> Join with code
+          </motion.button>
+        </motion.div>
+        <motion.div
+          className="home-compact-meta"
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.38, delay: 0.29 }}
+        >
+          <span><span className="live-dot" /> Live private rooms</span>
+          <span>Classic matching</span>
+          <span>2{"\u2013"}4 players</span>
+        </motion.div>
+      </div>
+
+      <motion.div
+        className="home-compact-art"
+        onMouseMove={handleStageMove}
+        onMouseLeave={handleStageLeave}
+        initial={{ opacity: 0, scale: 0.9 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.55, delay: 0.14, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div className="compact-glow" aria-hidden="true" />
+        <div className="compact-orbit-ring" aria-hidden="true" />
+        <span className="home-spark hs-1" aria-hidden="true">{"\u2726"}</span>
+        <span className="home-spark hs-2" aria-hidden="true">{"\u2726"}</span>
+        <span className="home-spark hs-3" aria-hidden="true">{"\u2726"}</span>
+
+        <motion.div
+          className="compact-card-motion compact-card-motion-back"
+          style={{ x: backX, y: backY }}
+          initial={{ opacity: 0, y: 36, rotate: 4 }}
+          animate={{ opacity: 1, y: 0, rotate: 0 }}
+          transition={{ duration: 0.58, delay: 0.18, ease: [0.22, 1, 0.36, 1] }}
+          aria-hidden="true"
+        >
+          <div className="compact-card compact-card-back">
+            <UnoCardBackArt />
+          </div>
+        </motion.div>
+
+        <motion.div
+          className="compact-card-motion compact-card-motion-front"
+          style={{ x: frontX, y: frontY }}
+          initial={{ opacity: 0, y: 46, rotate: -14, scale: 0.84 }}
+          animate={{ opacity: 1, y: 0, rotate: 0, scale: 1 }}
+          transition={{ duration: 0.62, delay: 0.24, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <div className="compact-float-front">
+            <motion.button
+              type="button"
+              className={`compact-card compact-card-front showcase-${spotlight.kind}`}
+              onClick={() => setShowcaseIdx((current) => (current + 1) % HOME_SHOWCASE_CARDS.length)}
+              initial={{ rotate: -8 }}
+              whileHover={{ y: -8, scale: 1.05, rotate: -3 }}
+              whileTap={{ scale: 0.95 }}
+              transition={{ type: "spring", stiffness: 320, damping: 20 }}
+              aria-label={`Showcase ${spotlight.corner} card, click to cycle card`}
+            >
+              <AnimatePresence mode="wait">
+                <motion.span
+                  key={spotlight.kind}
+                  className="showcase-card-inner"
+                  initial={{ opacity: 0, scale: 0.85, rotateY: -28 }}
+                  animate={{ opacity: 1, scale: 1, rotateY: 0 }}
+                  exit={{ opacity: 0, scale: 0.88, rotateY: 28 }}
+                  transition={{ duration: 0.22 }}
+                >
+                  <span className={`showcase-corner ${spotlight.kind === "draw10" ? "wide" : ""}`}>
+                    {spotlight.kind === "wild" ? <WildMarkSvg className="showcase-corner-wild" /> : spotlight.corner}
+                  </span>
+                  {spotlight.kind === "wild"
+                    ? <span className="showcase-wild-oval"><WildMarkSvg /></span>
+                    : <WildPowerCardSvg kind={spotlight.kind} />}
+                  <span className={`showcase-corner bottom ${spotlight.kind === "draw10" ? "wide" : ""}`}>
+                    {spotlight.kind === "wild" ? <WildMarkSvg className="showcase-corner-wild" /> : spotlight.corner}
+                  </span>
+                </motion.span>
+              </AnimatePresence>
+            </motion.button>
+          </div>
+        </motion.div>
+
+        <motion.div
+          className="compact-card-motion compact-card-motion-side"
+          style={{ x: sideX, y: sideY }}
+          initial={{ opacity: 0, y: 38, rotate: 28 }}
+          animate={{ opacity: 1, y: 0, rotate: 0 }}
+          transition={{ duration: 0.6, delay: 0.3, ease: [0.22, 1, 0.36, 1] }}
+          aria-hidden="true"
+        >
+          <div className="compact-card compact-card-side">
+            <span className="side-corner">7</span>
+            <small>YELLOW</small>
+            <strong>7</strong>
+            <span className="side-corner bottom">7</span>
+          </div>
+        </motion.div>
+
+        <motion.div
+          className="compact-chip compact-chip-top"
+          style={{ x: chipTopX }}
+          initial={{ opacity: 0, y: -10, scale: 0.9 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.45, delay: 0.36 }}
+          aria-hidden="true"
+        >
+          <span>TABLE SLOTS</span>
+          <b>02–04</b>
+        </motion.div>
+        <motion.div
+          className="compact-chip compact-chip-bottom"
+          style={{ x: chipBottomX }}
+          initial={{ opacity: 0, y: 12, scale: 0.9 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.45, delay: 0.42 }}
+          aria-hidden="true"
+        >
+          <span className="compact-chip-dot" />
+          FAST TURNS
+        </motion.div>
+      </motion.div>
+    </div>
+
+    <motion.div
+      className="home-compact-bottom"
+      initial={{ opacity: 0, y: 18 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.48, delay: 0.28, ease: [0.22, 1, 0.36, 1] }}
+    >
+      <div className="home-profile-card">
+        <div className="home-profile-heading">
+          <span className="section-kicker">YOUR PROFILE</span>
+          <small>Shown at the table</small>
+        </div>
+        <div className="home-profile-editor">
+          <motion.div
+            key={selectedAvatar}
+            className="profile-avatar"
+            initial={{ scale: 0.78, rotate: -10 }}
+            animate={{ scale: 1, rotate: 0 }}
+            transition={{ type: "spring", stiffness: 360, damping: 18 }}
+          >
+            {selectedAvatar}
+          </motion.div>
+          <label className="home-name-field">
+            <span>Display name</span>
+            <input
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") handleSave(); }}
+              maxLength={18}
+              aria-label="Display name"
+            />
+          </label>
+          <div className="home-avatar-picker" aria-label="Choose avatar">
+            {avatars.slice(0, 6).map((avatar) => (
+              <motion.button
+                key={avatar}
+                type="button"
+                whileHover={{ scale: 1.15, y: -2 }}
+                whileTap={{ scale: 0.9 }}
+                className={selectedAvatar === avatar ? "selected" : ""}
+                onClick={() => setSelectedAvatar(avatar)}
+                aria-label={`Choose ${avatar}`}
+              >
+                {avatar}
+              </motion.button>
+            ))}
+          </div>
+          <motion.button
+            type="button"
+            whileHover={{ scale: 1.04 }}
+            whileTap={{ scale: 0.94 }}
+            className={"save-button home-save-button" + (justSaved ? " saved" : "")}
+            onClick={handleSave}
+          >
+            <Check size={16} /> {justSaved ? "Saved" : "Save"}
+          </motion.button>
+        </div>
+      </div>
+
+      <div className="home-rules-card">
+        <span className="section-kicker">QUICK PLAY</span>
+        <div className="home-rule-list">
+          <span><b>01</b> Match color, number, or symbol</span>
+          <span><b>02</b> Wild cards change the color</span>
+          <span><b>03</b> Call UNO at one card</span>
+        </div>
+      </div>
+    </motion.div>
+  </section>;
+}
+
+function LegacyHomeView({ profile, setView, setDraftName, draftName, selectedAvatar, setSelectedAvatar, saveProfile }: { profile: Profile; setView: (v: View) => void; setDraftName: (v: string) => void; draftName: string; selectedAvatar: string; setSelectedAvatar: (v: string) => void; saveProfile: () => void }) {
+  return <>
+    <section className="hero"><div className="hero-copy"><div className="eyebrow"><span className="eyebrow-dot" /> PRIVATE ROOMS {"\u00b7"} LIVE PLAY</div><h1>Play together.<br /><span>Win together.</span></h1><p>Gather your crew, deal a little chaos, and make your next game night legendary.</p><div className="hero-actions"><button className="primary-button" onClick={() => setView("create")}><Flame size={18} fill="currentColor" /> Create a room <ChevronRight size={18} /></button><button className="secondary-button" onClick={() => setView("join")}><Link2 size={17} /> Join with code</button></div><div className="hero-meta"><span><span className="live-dot" /> 1,284 players online</span><span className="meta-divider" /> <span>Free to play</span></div></div><div className="hero-art"><div className="orb orb-one" /><div className="orb orb-two" /><div className="hero-card hero-card-back"><span>UNO</span></div><div className="hero-card hero-card-front"><span className="hero-card-inner">UNO</span><small>ARENA</small></div><div className="floating-chip chip-one"><span>{"\u26a1"}</span><strong>+4</strong><small>CHAOS</small></div><div className="floating-chip chip-two"><Trophy size={16} /><span>WIN STREAK</span><strong>08</strong></div><div className="hero-spark spark-one">{"\u2726"}</div><div className="hero-spark spark-two">{"\u2726"}</div></div></section>
+    <section className="profile-strip"><div className="section-kicker">YOUR ARENA PROFILE</div><div className="profile-editor"><div className="profile-avatar">{profile.avatar}</div><div className="profile-name"><label>Display name</label><input value={draftName} onChange={(e) => setDraftName(e.target.value)} maxLength={18} /></div><div className="avatar-picker"><label>Choose your vibe</label><div>{avatars.map((avatar) => <button key={avatar} className={selectedAvatar === avatar ? "selected" : ""} onClick={() => setSelectedAvatar(avatar)}>{avatar}</button>)}</div></div><button className="save-button" onClick={saveProfile}><Check size={17} /> Save profile</button></div></section>
+    <section className="feature-grid"><Feature icon={<Users />} title="Private rooms" text="A six-character invite is all your friends need to join the table." /><Feature icon={<Zap />} title="Instant chaos" text="Fast turns, clean rules, and just enough mayhem to keep it interesting." /><Feature icon={<Shield />} title="Play your way" text="Set the table size and house rules before the first card is dealt." /></section>
+    <section className="rules-section" id="rules"><div><div className="section-kicker">QUICK BRIEFING</div><h2>Know the table.<br /><span>Own the moment.</span></h2><p>Match the color, number, or symbol. Drop a Wild when you need a reset. And remember: one card left means one thing to say.</p><button className="text-button" onClick={() => setView("create")}>Set up your table <ArrowRight size={16} /></button></div><div className="rule-cards"><Rule number="01" title="Match it" text="Play the same color, number, or action symbol as the discard pile." /><Rule number="02" title="Change it" text="Wild cards let you call the next color. Use the power wisely." /><Rule number="03" title="Call it" text="Hit UNO when you are down to one card. First to empty wins." /></div></section>
+    <footer><Brand compact /><span>Play Together. Win Together.</span><span>{"\u00a9"} 2025 UNO Arena</span></footer>
+  </>;
+}
+
+function Feature({ icon, title, text }: { icon: React.ReactNode; title: string; text: string }) { return <div className="feature"><div className="feature-icon">{icon}</div><h3>{title}</h3><p>{text}</p></div>; }
+function Rule({ number, title, text }: { number: string; title: string; text: string }) { return <div className="rule"><span>{number}</span><div><h3>{title}</h3><p>{text}</p></div></div>; }
+
+function CreateView({ room, maxPlayers, setMaxPlayers, startingCards, setStartingCards, onBack, onCreate }: { room: string; maxPlayers: number; setMaxPlayers: (v: number) => void; startingCards: number; setStartingCards: (v: number) => void; onBack: () => void; onCreate: () => void }) {
+  return <section className="flow-page"><button className="back-button" onClick={onBack}><ArrowLeft size={17} /> Back to home</button><div className="flow-layout"><div className="flow-copy"><div className="eyebrow"><span className="eyebrow-dot" /> NEW PRIVATE ROOM</div><h1>Set the<br /><span>table.</span></h1><p>Choose the pace. Your room code will be ready the second you hit launch.</p><div className="code-preview"><span>ROOM CODE</span><strong>{room}</strong><small>Friends can join with this code</small></div></div><div className="settings-card"><div className="card-heading"><div><span className="section-kicker">ROOM SETTINGS</span><h2>Make it yours.</h2></div><Palette size={22} /></div><label className="setting-label">Players <span>{maxPlayers} max</span></label><div className="segmented">{[2, 3, 4].map((value) => <button key={value} className={maxPlayers === value ? "selected" : ""} onClick={() => setMaxPlayers(value)}>{value}<small>players</small></button>)}</div><label className="setting-label">Starting hand <span>{startingCards} cards</span></label><input type="range" min="5" max="9" value={startingCards} onChange={(e) => setStartingCards(Number(e.target.value))} /><div className="range-labels"><span>5 {"\u00b7"} quick</span><span>9 {"\u00b7"} epic</span></div><div className="toggle-row"><div><strong>Standard rules</strong><small>Classic Arena rules are on</small></div><div className="toggle on"><span /></div></div><div className="toggle-row muted-row"><div><strong>Stacking</strong><small>Coming to custom rooms</small></div><div className="toggle"><span /></div></div><button className="primary-button full" onClick={onCreate}><Gamepad2 size={18} /> Create private room</button></div></div></section>;
+}
+
+const legacyRoomRuleOptions: Array<{ key: keyof HouseRules; label: string; detail: string; icon: string; group: "draw" | "special" }> = [
+  { key: "stacking", label: "Stack +2", detail: "Pass the penalty with another +2", icon: "+2", group: "draw" },
+  { key: "stackWild4", label: "Stack +4", detail: "Only +4 can answer a +4", icon: "+4", group: "draw" },
+  { key: "drawUntilPlayable", label: "Pick until playable", detail: "Draw until you find a legal card", icon: "\u2197", group: "draw" },
+  { key: "forcedPlay", label: "Forced play", detail: "Auto-play the card you just drew", icon: "\u25b6", group: "draw" },
+  { key: "skipAll", label: "Skip all", detail: "Skip everyone and play same color again", icon: "\u21bb", group: "special" },
+  { key: "drawAll", label: "All drop", detail: "Drop all cards in your hand of that color", icon: "\u21c7", group: "special" },
+  { key: "draw6", label: "+6 card", detail: "Add custom wild +6 cards", icon: "+6", group: "special" },
+  { key: "draw10", label: "+10 card", detail: "Add custom wild +10 cards", icon: "+10", group: "special" },
+  { key: "sevenZero", label: "7\u20130 swap", detail: "7 swaps hands, 0 rotates hands", icon: "7\u00b70", group: "special" },
+];
+
+const roomRuleOptions: Array<{ key: keyof HouseRules; label: string; detail: string; icon: string; group: "draw" | "special" }> = [
+  { key: "stacking", label: "Stack +2", detail: "Pass the penalty with another +2", icon: "+2", group: "draw" },
+  { key: "stackWild4", label: "Stack +4", detail: "Only +4 can answer a +4", icon: "+4", group: "draw" },
+  { key: "drawUntilPlayable", label: "Pick from deck", detail: "Draw to match + Wild PICK draws to chosen color", icon: "\u21c7", group: "draw" },
+  { key: "forcedPlay", label: "Forced play", detail: "Auto-play the card you just drew", icon: "\u25b6", group: "draw" },
+  { key: "skipAll", label: "Skip all", detail: "Skip everyone and play same color again", icon: "\u21bb", group: "special" },
+  { key: "drawAll", label: "All drop", detail: "Drop all cards in your hand of that color", icon: "\u21c7", group: "special" },
+  { key: "draw6", label: "+6 card", detail: "Add custom wild +6 cards", icon: "+6", group: "special" },
+  { key: "draw10", label: "+10 card", detail: "Add custom wild +10 cards", icon: "+10", group: "special" },
+  { key: "unoPenalty", label: "Missed UNO penalty", detail: "Draw 2 if you miss the call", icon: "!", group: "special" },
+  { key: "sevenZero", label: "7\u20130 swap", detail: "7 swaps hands, 0 rotates hands", icon: "7\u00b70", group: "special" },
+];
+
+function LegacyCreateRoomView({ room, maxPlayers, setMaxPlayers, startingCards, setStartingCards, roomRules, setRoomRules, onBack, onCreate }: { room: string; maxPlayers: number; setMaxPlayers: (v: number) => void; startingCards: number; setStartingCards: (v: number) => void; roomRules: HouseRules; setRoomRules: (v: HouseRules) => void; onBack: () => void; onCreate: () => void }) {
+  const updateRule = (key: keyof HouseRules) => {
+    const next = { ...roomRules, [key]: !roomRules[key] };
+    if (key === "stackWild4" && !roomRules.stacking) next.stacking = true;
+    if (key === "stacking" && roomRules.stacking) next.stackWild4 = false;
+    setRoomRules(next);
+  };
+  const ruleCards = (group: "draw" | "special") => roomRuleOptions.filter((rule) => rule.group === group).map((rule) => <button key={rule.key} className={`rule-chip ${roomRules[rule.key] ? "selected" : ""}`} onClick={() => updateRule(rule.key)} aria-pressed={roomRules[rule.key]}><span className="rule-chip-icon">{rule.icon}</span><span><strong>{rule.label}</strong><small>{rule.detail}</small></span><i>{roomRules[rule.key] ? "\u2713" : "+"}</i></button>);
+  return <section className="flow-page create-page"><button className="back-button" onClick={onBack}><ArrowLeft size={17} /> Back to home</button><div className="create-heading"><div><div className="eyebrow"><span className="eyebrow-dot" /> NEW PRIVATE ROOM</div><h1>Set the <span>table.</span></h1><p>Choose the pace, then make the chaos yours. Everyone in the room plays by the same rules.</p></div><div className="code-preview"><span>ROOM CODE</span><strong>{room}</strong><small>Ready to share after launch</small></div></div><div className="create-card"><div className="create-basics"><div className="card-heading"><div><span className="section-kicker">ROOM BASICS</span><h2>Start clean.</h2></div><Palette size={22} /></div><label className="setting-label">Players <span>{maxPlayers} max</span></label><div className="segmented">{[2, 3, 4].map((value) => <button key={value} className={maxPlayers === value ? "selected" : ""} onClick={() => setMaxPlayers(value)}>{value}<small>players</small></button>)}</div><label className="setting-label">Starting hand <span>{startingCards} cards</span></label><input type="range" min="5" max="9" value={startingCards} onChange={(e) => setStartingCards(Number(e.target.value))} /><div className="range-labels"><span>5 {"\u00b7"} quick</span><span>9 {"\u00b7"} epic</span></div><div className="standard-note"><span className="standard-check">{"\u2713"}</span><div><strong>Classic UNO matching</strong><small>Color, number, symbol, or Wild. Stacking is off by default.</small></div></div><button className="primary-button full" onClick={onCreate}><Gamepad2 size={18} /> Create private room</button></div><div className="rules-panel"><div className="rules-panel-heading"><div><span className="section-kicker">HOUSE RULES</span><h2>Choose the chaos.</h2></div><span className="rules-count">{Object.values(roomRules).filter(Boolean).length} active</span></div><div className="rule-section-label">DRAW & TURN RULES</div><div className="rule-grid">{ruleCards("draw")}</div><div className="rule-section-label">SPECIAL CARDS</div><div className="rule-grid">{ruleCards("special")}</div><p className="rules-footnote">Every rule is shown to players before the round starts. Turn stacking off to force the next player to draw the full penalty.</p></div></div></section>;
+}
+
+const RULE_PRESETS: Array<{ id: string; label: string; rules: HouseRules }> = [
+  { id: "classic", label: "Classic", rules: { ...DEFAULT_RULES } },
+  {
+    id: "party",
+    label: "Party",
+    rules: { ...DEFAULT_RULES, stacking: true, skipAll: true, drawAll: true, sevenZero: true, unoPenalty: true },
+  },
+  {
+    id: "mercy",
+    label: "No Mercy",
+    rules: {
+      stacking: true,
+      stackWild4: true,
+      drawUntilPlayable: true,
+      forcedPlay: false,
+      skipAll: true,
+      drawAll: true,
+      draw6: true,
+      draw10: true,
+      unoPenalty: true,
+      sevenZero: true,
+    },
+  },
+];
+
+function rulesMatch(a: HouseRules, b: HouseRules): boolean {
+  return (Object.keys(DEFAULT_RULES) as Array<keyof HouseRules>).every((key) => a[key] === b[key]);
+}
+
+function CreateRoomView({
+  room,
+  copiedRoom,
+  onCopyRoom,
+  onRefreshRoom,
+  maxPlayers,
+  setMaxPlayers,
+  startingCards,
+  setStartingCards,
+  roomRules,
+  setRoomRules,
+  teamMode,
+  setTeamMode,
+  onBack,
+  onCreate,
+}: {
+  room: string;
+  copiedRoom: boolean;
+  onCopyRoom: () => void;
+  onRefreshRoom: () => void;
+  maxPlayers: number;
+  setMaxPlayers: (v: number) => void;
+  startingCards: number;
+  setStartingCards: (v: number) => void;
+  roomRules: HouseRules;
+  setRoomRules: (v: HouseRules) => void;
+  teamMode: boolean;
+  setTeamMode: (v: boolean) => void;
+  onBack: () => void;
+  onCreate: () => void;
+}) {
+  const updateRule = (key: keyof HouseRules) => {
+    const next = { ...roomRules, [key]: !roomRules[key] };
+    if (key === "stackWild4" && !roomRules.stacking) next.stacking = true;
+    if (key === "stacking" && roomRules.stacking) next.stackWild4 = false;
+    setRoomRules(next);
+  };
+  const ruleCards = (group: "draw" | "special") =>
+    roomRuleOptions
+      .filter((rule) => rule.group === group)
+      .map((rule) => (
+        <motion.button
+          key={rule.key}
+          type="button"
+          whileHover={{ y: -2 }}
+          whileTap={{ scale: 0.97 }}
+          className={`rule-chip rule-kind-${rule.key} ${roomRules[rule.key] ? "selected" : ""}`}
+          onClick={() => updateRule(rule.key)}
+          aria-pressed={roomRules[rule.key]}
+        >
+          <span className="rule-chip-icon">{rule.icon}</span>
+          <span>
+            <strong>{rule.label}</strong>
+            <small>{rule.detail}</small>
+          </span>
+          <i>{roomRules[rule.key] ? "\u2713" : "+"}</i>
+        </motion.button>
+      ));
+  const teamEnabled = maxPlayers === 4 && teamMode;
+  const activeCount = Object.values(roomRules).filter(Boolean).length;
+
+  return (
+    <section className="flow-page create-page">
+      <button className="back-button" onClick={onBack}>
+        <ArrowLeft size={17} /> Back to home
+      </button>
+      <motion.div
+        className="create-heading"
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div>
+          <div className="eyebrow">
+            <span className="eyebrow-dot" /> NEW PRIVATE ROOM
+          </div>
+          <h1>
+            Set the <span className="hero-accent-shimmer">table.</span>
+          </h1>
+          <p>Choose the pace, then make the chaos yours. Everyone in the room plays by the same rules.</p>
+        </div>
+        <div className="code-preview">
+          <div className="code-preview-top">
+            <span>ROOM CODE</span>
+            <div className="code-preview-actions">
+              <button type="button" onClick={onCopyRoom} aria-label="Copy room code" title="Copy code">
+                {copiedRoom ? <Check size={13} /> : <Copy size={13} />}
+              </button>
+              <button type="button" onClick={onRefreshRoom} aria-label="New room code" title="New code">
+                <RotateCcw size={13} />
+              </button>
+            </div>
+          </div>
+          <strong>{room}</strong>
+          <small>{copiedRoom ? "Copied to clipboard" : "Carried directly into lobby"}</small>
+        </div>
+      </motion.div>
+
+      <motion.div
+        className="create-card"
+        initial={{ opacity: 0, y: 18 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.42, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div className="create-basics">
+          <div className="card-heading">
+            <div>
+              <span className="section-kicker">ROOM BASICS</span>
+              <h2>Start clean.</h2>
+            </div>
+            <Palette size={22} />
+          </div>
+          <label className="setting-label">
+            Players <span>{maxPlayers} max</span>
+          </label>
+          <div className="segmented">
+            {[2, 3, 4].map((value) => (
+              <button
+                key={value}
+                type="button"
+                className={maxPlayers === value ? "selected" : ""}
+                onClick={() => {
+                  setMaxPlayers(value);
+                  if (value !== 4) setTeamMode(false);
+                }}
+              >
+                {value}
+                <small>players</small>
+              </button>
+            ))}
+          </div>
+          <label className="setting-label">
+            Starting hand <span>{startingCards} cards</span>
+          </label>
+          <input
+            type="range"
+            min="5"
+            max="9"
+            value={startingCards}
+            onChange={(e) => setStartingCards(Number(e.target.value))}
+          />
+          <div className="range-labels">
+            <span>5 {"\u00b7"} quick</span>
+            <span>9 {"\u00b7"} epic</span>
+          </div>
+          <div className={`team-rule-card ${teamEnabled ? "selected" : ""} ${maxPlayers !== 4 ? "disabled-team" : ""}`}>
+            <span className="team-rule-icon">2v2</span>
+            <div>
+              <strong>Team table</strong>
+              <small>{maxPlayers === 4 ? "Partner hands are visible at the top seat" : "Available only with 4 players"}</small>
+            </div>
+            <button
+              type="button"
+              className={`toggle ${teamEnabled ? "on" : ""}`}
+              onClick={() => maxPlayers === 4 && setTeamMode(!teamMode)}
+              aria-label="Toggle team table"
+              disabled={maxPlayers !== 4}
+            >
+              <span />
+            </button>
+          </div>
+          <div className="standard-note">
+            <span className="standard-check">{"\u2713"}</span>
+            <div>
+              <strong>Classic UNO matching</strong>
+              <small>Color, number, symbol, or Wild. Toggle house chaos on the right.</small>
+            </div>
+          </div>
+          <motion.button
+            type="button"
+            whileHover={{ y: -2, scale: 1.015 }}
+            whileTap={{ scale: 0.97 }}
+            className="primary-button full create-launch-btn"
+            onClick={onCreate}
+          >
+            <Gamepad2 size={18} /> Create private room
+          </motion.button>
+        </div>
+
+        <div className="rules-panel">
+          <div className="rules-panel-heading">
+            <div>
+              <span className="section-kicker">HOUSE RULES</span>
+              <h2>Choose the chaos.</h2>
+            </div>
+            <div className="rules-controls-right">
+              <div className="rule-presets" role="group" aria-label="Rule presets">
+                {RULE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`preset-pill ${rulesMatch(roomRules, preset.rules) ? "selected" : ""}`}
+                    onClick={() => setRoomRules({ ...preset.rules })}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <span className="rules-count">{activeCount} active</span>
+            </div>
+          </div>
+          <div className="rule-section-label">DRAW & TURN RULES</div>
+          <div className="rule-grid">{ruleCards("draw")}</div>
+          <div className="rule-section-label">SPECIAL CARDS</div>
+          <div className="rule-grid">{ruleCards("special")}</div>
+          <p className="rules-footnote">Every rule is shown to players before the round starts. Turn stacking off to force the next player to draw the full penalty.</p>
+        </div>
+      </motion.div>
+    </section>
+  );
+}
+
+function JoinView({
+  code,
+  setCode,
+  onBack,
+  onJoin,
+  onPasteError,
+}: {
+  code: string;
+  setCode: (v: string) => void;
+  onBack: () => void;
+  onJoin: () => void;
+  onPasteError: () => void;
+}) {
+  const ready = code.length === 6;
+
+  const handlePaste = async () => {
+    try {
+      const text = await navigator.clipboard?.readText();
+      if (text) {
+        const cleaned = text.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+        if (cleaned) setCode(cleaned);
+        else onPasteError();
+      } else {
+        onPasteError();
+      }
+    } catch {
+      onPasteError();
+    }
+  };
+
+  return (
+    <section className="flow-page join-page">
+      <button className="back-button" onClick={onBack}>
+        <ArrowLeft size={17} /> Back to home
+      </button>
+      <motion.div
+        className="join-card"
+        initial={{ opacity: 0, y: 18, scale: 0.96 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div className="join-icon-wrap">
+          <span className="join-icon-ring" aria-hidden="true" />
+          <div className="join-icon">
+            <Link2 size={26} />
+          </div>
+        </div>
+        <div className="eyebrow">
+          <span className="eyebrow-dot" /> JOIN A PRIVATE ROOM
+        </div>
+        <h1>
+          Your seat<br />
+          <span className="hero-accent-shimmer">is waiting.</span>
+        </h1>
+        <p>Enter the six-character code your friend shared with you.</p>
+
+        <div className={`join-input-wrap ${ready ? "is-code-ready" : ""}`}>
+          <input
+            className="code-input"
+            value={code}
+            onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && ready) onJoin();
+            }}
+            placeholder="A7K9QX"
+            maxLength={6}
+            aria-label="Room code"
+            autoFocus
+          />
+          <div className="join-slot-meter" aria-hidden="true">
+            {Array.from({ length: 6 }).map((_, index) => (
+              <span key={index} className={index < code.length ? "filled" : ""} />
+            ))}
+          </div>
+          <div className="join-input-tools">
+            <span className={`join-char-status ${ready ? "is-code-ready" : ""}`}>
+              {ready ? "Code ready \u2014 join now" : `${code.length}/6 characters`}
+            </span>
+            <div className="join-tool-buttons">
+              {code.length > 0 && (
+                <button type="button" onClick={() => setCode("")}>
+                  Clear
+                </button>
+              )}
+              <button type="button" onClick={handlePaste}>
+                Paste
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <motion.button
+          type="button"
+          whileHover={ready ? { y: -2, scale: 1.02 } : undefined}
+          whileTap={ready ? { scale: 0.97 } : undefined}
+          className={`primary-button full ${ready ? "join-ready-btn" : ""}`}
+          onClick={onJoin}
+          disabled={!ready}
+        >
+          Join the room <ChevronRight size={18} />
+        </motion.button>
+        <div className="join-note">
+          <Shield size={14} /> Only people with the code can enter.
+        </div>
+      </motion.div>
+    </section>
+  );
+}
+
+function Lobby({
+  room,
+  players,
+  maxPlayers,
+  startingCards,
+  roomRules,
+  teamMode,
+  isHost,
+  copied,
+  onCopyRoom,
+  onCopyLink,
+  onBack,
+  onStart,
+}: {
+  room: string;
+  players: RoomPlayer[];
+  maxPlayers: number;
+  startingCards: number;
+  roomRules: HouseRules;
+  teamMode: boolean;
+  isHost: boolean;
+  copied: string;
+  onCopyRoom: () => void;
+  onCopyLink: () => void;
+  onBack: () => void;
+  onStart: () => void;
+}) {
+  const activeRuleLabels = roomRuleOptions
+    .filter((rule) => roomRules[rule.key])
+    .map((rule) => rule.icon === "!" ? "UNO penalty" : rule.label);
+
+  return (
+    <section className="flow-page lobby-page">
+      <div className="lobby-top">
+        <button className="back-button" onClick={onBack}>
+          <ArrowLeft size={17} /> Leave room
+        </button>
+        <div className="lobby-room">
+          <span>ROOM CODE</span>
+          <strong>{room}</strong>
+          <button type="button" onClick={onCopyRoom} aria-label="Copy room code">
+            {copied === "room" ? <Check size={15} /> : <Copy size={15} />}
+          </button>
+        </div>
+      </div>
+
+      <motion.div
+        className="lobby-heading"
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div>
+          <div className="eyebrow">
+            <span className="eyebrow-dot" /> WAITING LOBBY
+          </div>
+          <h1>
+            Get your crew<br />
+            <span className="hero-accent-shimmer">in position.</span>
+          </h1>
+        </div>
+        <div className="lobby-actions">
+          <motion.button
+            type="button"
+            whileHover={{ y: -2 }}
+            whileTap={{ scale: 0.97 }}
+            className="secondary-button"
+            onClick={onCopyLink}
+          >
+            {copied === "link" ? <Check size={16} /> : <Share2 size={16} />} {copied === "link" ? "Link copied" : "Share invite"}
+          </motion.button>
+          <div className="player-count">
+            <Users size={16} /> {players.length}/{maxPlayers}
+          </div>
+        </div>
+      </motion.div>
+
+      <motion.div
+        className="lobby-grid"
+        initial={{ opacity: 0, y: 18 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.42, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div className="players-card">
+          <div className="card-heading">
+            <div>
+              <span className="section-kicker">THE TABLE</span>
+              <h2>
+                Players <span>{players.length}/{maxPlayers}</span>
+              </h2>
+            </div>
+            <span className="live-badge">
+              <span className="live-dot" /> LIVE
+            </span>
+          </div>
+          <div className="lobby-players">
+            {players.map((player, index) => (
+              <motion.div
+                className="lobby-player"
+                key={player.id}
+                initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                transition={{ delay: 0.08 + index * 0.06 }}
+              >
+                <div className="avatar">{player.avatar}</div>
+                <div>
+                  <strong>{player.name}</strong>
+                  <span>{player.host ? "Host" : "Ready to play"}</span>
+                </div>
+                {player.host && <Crown className="gold" size={17} />}
+                {player.ready && (
+                  <span className="ready">
+                    <Check size={13} /> Ready
+                  </span>
+                )}
+              </motion.div>
+            ))}
+            {Array.from({ length: Math.max(0, maxPlayers - players.length) }).map((_, i) => (
+              <div className="empty-seat" key={i}>
+                <span>+</span>
+                <div>
+                  <strong>Open seat</strong>
+                <small>Invite a friend with the room code</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="launch-card">
+          <div className="launch-orb">
+            <Sparkles size={27} />
+          </div>
+          <span className="section-kicker">HOST CONTROLS</span>
+          <h2>
+            Ready when<br />you are.
+          </h2>
+          <p>{isHost ? "Invite at least one more player, then start the round." : "Waiting for the host to start the live round."} Players join from another browser with this room code.</p>
+          <div className="lobby-rule-pills">
+            <span>{maxPlayers} players</span>
+            <span>{startingCards} cards</span>
+            {teamMode && maxPlayers === 4 && <span>2v2 Teams</span>}
+            {activeRuleLabels.slice(0, 3).map((label) => (
+              <span key={label} className="accent">{label}</span>
+            ))}
+            {activeRuleLabels.length > 3 && <span className="accent">+{activeRuleLabels.length - 3} more</span>}
+          </div>
+          <motion.button
+            type="button"
+            whileHover={{ y: -2, scale: 1.02 }}
+            whileTap={{ scale: 0.97 }}
+            className="primary-button full lobby-start-btn"
+            onClick={onStart}
+            disabled={!isHost || players.length < 2}
+          >
+            <Play size={17} fill="currentColor" /> {isHost ? "Start the game" : "Waiting for host"}
+          </motion.button>
+          <small>
+            <Shield size={13} /> Private room {"\u00b7"} {activeRuleLabels.length ? `${activeRuleLabels.length} active rule${activeRuleLabels.length === 1 ? "" : "s"}` : "Classic rules"}
+          </small>
+        </div>
+      </motion.div>
+    </section>
+  );
+}
+
+function formatTime(totalSeconds: number): string { const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, "0"); const seconds = (totalSeconds % 60).toString().padStart(2, "0"); return `${minutes}:${seconds}`; }
+
+type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null };
+
+
+function StopwatchIcon() {
+  return (
+    <svg className="hud-stopwatch-svg" viewBox="0 0 48 48" aria-hidden="true">
+      <rect x="20" y="3" width="8" height="4" rx="1.5" fill="#ffd95a" stroke="#7d2c10" strokeWidth="1.8" />
+      <path d="M35 11 L38 8" stroke="#ffd95a" strokeWidth="4" strokeLinecap="round" />
+      <circle cx="24" cy="26" r="17" fill="#ffe063" stroke="#9e3914" strokeWidth="2.4" />
+      <circle cx="24" cy="26" r="13" fill="#fff7e2" stroke="#f2a235" strokeWidth="1.6" />
+      <path d="M24 26 L24 17" stroke="#e42d2d" strokeWidth="3" strokeLinecap="round" />
+      <path d="M24 26 L30 29" stroke="#9e3914" strokeWidth="2.4" strokeLinecap="round" />
+      <circle cx="24" cy="26" r="2.3" fill="#e42d2d" />
+    </svg>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg className="hud-gear-svg" viewBox="0 0 48 48" aria-hidden="true">
+      <defs>
+        <linearGradient id="gear-gold" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ffe77a" />
+          <stop offset="55%" stopColor="#ffb32c" />
+          <stop offset="100%" stopColor="#e26e12" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M21 5 L27 5 L28.4 10.2 A14 14 0 0 1 32.8 12 L37.5 9.2 L41.8 13.5 L39 18.2 A14 14 0 0 1 40.8 22.6 L46 24 L46 30 L40.8 31.4 A14 14 0 0 1 39 35.8 L41.8 40.5 L37.5 44.8 L32.8 42 A14 14 0 0 1 28.4 43.8 L27 49 L21 49 L19.6 43.8 A14 14 0 0 1 15.2 42 L10.5 44.8 L6.2 40.5 L9 35.8 A14 14 0 0 1 7.2 31.4 L2 30 L2 24 L7.2 22.6 A14 14 0 0 1 9 18.2 L6.2 13.5 L10.5 9.2 L15.2 12 A14 14 0 0 1 19.6 10.2 Z"
+        transform="translate(0 -3)"
+        fill="url(#gear-gold)"
+        stroke="#782a0d"
+        strokeWidth="2.4"
+        strokeLinejoin="round"
+      />
+      <circle cx="24" cy="24" r="6.5" fill="#9c3f16" stroke="#ffd86e" strokeWidth="2" />
+    </svg>
+  );
+}
+
+function SmileyChatIcon() {
+  return (
+    <svg className="hud-chat-svg" viewBox="0 0 48 48" aria-hidden="true">
+      <defs>
+        <radialGradient id="chat-face" cx="38%" cy="32%" r="70%">
+          <stop offset="0%" stopColor="#fff08a" />
+          <stop offset="65%" stopColor="#ffcf33" />
+          <stop offset="100%" stopColor="#ea9612" />
+        </radialGradient>
+      </defs>
+      <circle cx="24" cy="24" r="20" fill="url(#chat-face)" stroke="#8e3a10" strokeWidth="2.6" />
+      <ellipse cx="17.5" cy="19.5" rx="2.4" ry="3.2" fill="#5e2307" />
+      <ellipse cx="30.5" cy="19.5" rx="2.4" ry="3.2" fill="#5e2307" />
+      <path d="M15 27 C17.5 34 30.5 34 33 27" fill="none" stroke="#5e2307" strokeWidth="3.2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function UnoCallButtonArt() {
+  const uid = useId().replace(/:/g, "");
+  return (
+    <svg className="uno-call-svg" viewBox="0 0 160 156" aria-hidden="true">
+      <defs>
+        <radialGradient id={`ub-sh-${uid}`} cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stopColor="#260703" stopOpacity="0.52" />
+          <stop offset="68%" stopColor="#260703" stopOpacity="0.28" />
+          <stop offset="100%" stopColor="#260703" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={`ub-base-side-${uid}`} x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stopColor="#72add2" />
+          <stop offset="48%" stopColor="#b9e2fa" />
+          <stop offset="100%" stopColor="#5895bc" />
+        </linearGradient>
+        <linearGradient id={`ub-base-top-${uid}`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ffffff" />
+          <stop offset="52%" stopColor="#d8effd" />
+          <stop offset="100%" stopColor="#a0d3f2" />
+        </linearGradient>
+        <linearGradient id={`ub-cap-side-${uid}`} x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stopColor="#8f0c1d" />
+          <stop offset="44%" stopColor="#d6182d" />
+          <stop offset="100%" stopColor="#810918" />
+        </linearGradient>
+        <radialGradient id={`ub-cap-top-${uid}`} cx="36%" cy="28%" r="72%">
+          <stop offset="0%" stopColor="#ff7d7f" />
+          <stop offset="45%" stopColor="#ef2134" />
+          <stop offset="100%" stopColor="#ba0d1e" />
+        </radialGradient>
+        <linearGradient id={`ub-gold-${uid}`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#fff464" />
+          <stop offset="58%" stopColor="#ffcf19" />
+          <stop offset="100%" stopColor="#f29400" />
+        </linearGradient>
+      </defs>
+
+      {/* Tabletop soft drop shadow */}
+      <ellipse cx="80" cy="108" rx="70" ry="44" fill={`url(#ub-sh-${uid})`} />
+
+      {/* Sky-blue pedestal cylindrical base */}
+      <path d="M16 90 A64 46 0 0 0 144 90 L144 102 A64 46 0 0 1 16 102 Z" fill={`url(#ub-base-side-${uid})`} />
+      <ellipse cx="80" cy="90" rx="64" ry="46" fill={`url(#ub-base-top-${uid})`} stroke="rgba(255,255,255,0.9)" strokeWidth="2.2" />
+      <ellipse cx="80" cy="87" rx="52.5" ry="37" fill="#6ca2c7" opacity="0.58" />
+
+      {/* 3D red button cylindrical body + glossy domed cap */}
+      <g className="uno-call-svg-cap">
+        <path d="M30 62 A50 37 0 0 0 130 62 L130 81 A50 37 0 0 1 30 81 Z" fill={`url(#ub-cap-side-${uid})`} />
+        <ellipse cx="80" cy="61" rx="50" ry="37" fill={`url(#ub-cap-top-${uid})`} stroke="rgba(255, 198, 198, 0.52)" strokeWidth="2" />
+        <path d="M40 48 A43 30 0 0 1 112 37" fill="none" stroke="rgba(255, 255, 255, 0.44)" strokeWidth="4.2" strokeLinecap="round" />
+
+        <text
+          x="80"
+          y="49"
+          textAnchor="middle"
+          fill="#ffffff"
+          stroke="#6b0915"
+          strokeWidth="3.5"
+          paintOrder="stroke"
+          fontFamily="Arial Black, Arial, sans-serif"
+          fontSize="17"
+          fontWeight="900"
+          letterSpacing="1.2"
+        >
+          CALL
+        </text>
+        <g transform="rotate(-7 80 71)">
+          <text
+            x="81.5"
+            y="84.5"
+            textAnchor="middle"
+            fill="#1f070a"
+            stroke="#1f070a"
+            strokeWidth="6.4"
+            paintOrder="stroke"
+            fontFamily="Arial Black, Impact, Arial, sans-serif"
+            fontSize="31"
+            fontWeight="900"
+            fontStyle="italic"
+            letterSpacing="-1.6"
+          >
+            UNO
+          </text>
+          <text
+            x="80"
+            y="82"
+            textAnchor="middle"
+            fill={`url(#ub-gold-${uid})`}
+            stroke="#2a0a0e"
+            strokeWidth="5"
+            paintOrder="stroke"
+            fontFamily="Arial Black, Impact, Arial, sans-serif"
+            fontSize="31"
+            fontWeight="900"
+            fontStyle="italic"
+            letterSpacing="-1.6"
+          >
+            UNO
+          </text>
+        </g>
+      </g>
+    </svg>
+  );
+}
+
+const WHEEL_COLORS: Array<{ key: Exclude<Color, "wild">; label: string; quad: "tl" | "tr" | "bl" | "br" }> = [
+  { key: "red", label: "Red", quad: "tl" },
+  { key: "blue", label: "Blue", quad: "tr" },
+  { key: "yellow", label: "Yellow", quad: "bl" },
+  { key: "green", label: "Green", quad: "br" },
+];
+
+function wildPromptMeta(card: Card, stacking: boolean): { tag: string; title: string; subtitle: string; powerClass: string } {
+  if (card.kind === "draw10") {
+    return {
+      tag: "WILD +10",
+      title: "Choose the next color",
+      subtitle: stacking ? "Next player stacks +10 or draws 10" : "Next player draws 10 cards and skips",
+      powerClass: "power-draw10",
+    };
+  }
+  if (card.kind === "draw6") {
+    return {
+      tag: "WILD +6",
+      title: "Choose the next color",
+      subtitle: stacking ? "Next player stacks +6 or draws 6" : "Next player draws 6 cards and skips",
+      powerClass: "power-draw6",
+    };
+  }
+  if (card.kind === "wild4") {
+    return {
+      tag: "WILD +4",
+      title: "Choose the next color",
+      subtitle: stacking ? "Next player stacks +4 or draws 4" : "Next player draws 4 cards and skips",
+      powerClass: "power-wild4",
+    };
+  }
+  if (card.kind === "drawAll") {
+    return {
+      tag: "WILD ALL DROP",
+      title: "Choose the next color",
+      subtitle: "Drop all cards in your hand matching this color",
+      powerClass: "power-special",
+    };
+  }
+  if (card.kind === "skipAll") {
+    return {
+      tag: "WILD SKIP ALL",
+      title: "Choose the next color",
+      subtitle: "Everyone else is skipped — play again",
+      powerClass: "power-special",
+    };
+  }
+  if (card.kind === "drawPile") {
+    return {
+      tag: "WILD PICK",
+      title: "Choose the next color",
+      subtitle: "Next player draws from deck until they get this color",
+      powerClass: "power-special",
+    };
+  }
+  return {
+    tag: "WILD CARD",
+    title: "Choose the next color",
+    subtitle: "Tap a wedge on the wheel to set the active color",
+    powerClass: "power-wild",
+  };
+}
+
+function WildColorWheel({ card, rules, onChoose }: { card: Card; rules: HouseRules; onChoose: (color: Exclude<Color, "wild">) => void }) {
+  const meta = wildPromptMeta(card, rules.stacking);
+  return (
+    <motion.div
+      className="uno-modal-backdrop uno-color-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.18 }}
+    >
+      <motion.section
+        className={`uno-color-stage ${meta.powerClass}`}
+        aria-label={meta.title}
+        initial={{ opacity: 0, scale: 0.78, y: 12 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.86 }}
+        transition={{ type: "spring", stiffness: 320, damping: 24 }}
+      >
+        <div className="wheel-heading">
+          <span className="wheel-tag">
+            <span className="wheel-tag-dots" aria-hidden="true">
+              <i className="r" /><i className="b" /><i className="y" /><i className="g" />
+            </span>
+            {meta.tag}
+          </span>
+          <h2>{meta.title}</h2>
+          <p>{meta.subtitle}</p>
+        </div>
+
+        <div className="uno-color-wheel" role="group" aria-label="Wild color wheel">
+          <div className="wheel-outer-halo" aria-hidden="true" />
+          <div className="wheel-quad-grid">
+            {WHEEL_COLORS.map((color) => (
+              <button
+                key={color.key}
+                type="button"
+                className={`wheel-slice ${color.key} quad-${color.quad}`}
+                onClick={() => onChoose(color.key)}
+                aria-label={`Choose ${color.label}`}
+              >
+                <span className="wheel-slice-sheen" aria-hidden="true" />
+                <span className="wheel-slice-label">{color.label}</span>
+              </button>
+            ))}
+          </div>
+          <div className="wheel-center-hub" aria-hidden="true">
+            <div className="wheel-hub-ring" />
+            <div className="wheel-hub-core">
+              <div className="wheel-hub-card">
+                <CardView card={card} small />
+              </div>
+            </div>
+          </div>
+        </div>
+      </motion.section>
+    </motion.div>
+  );
+}
+
+function seatOriginCoords(playerId: string | undefined, game: GameState, profileId: string) {
+  if (!playerId || playerId === profileId) {
+    return { left: "51%", top: "86%", rotate: -3, scale: 0.9 };
+  }
+  const seat = getOpponentSeats(game.players, profileId).find(({ player }) => player.id === playerId)?.seat;
+  if (seat === 1) return { left: "58%", top: "13.5%", rotate: 4, scale: 0.56 };
+  if (seat === 2) return { left: "21%", top: "53%", rotate: -18, scale: 0.52 };
+  if (seat === 3) return { left: "79%", top: "53%", rotate: 18, scale: 0.52 };
+  return { left: "51%", top: "86%", rotate: -3, scale: 0.9 };
+}
+
+function buildCircularWinKeyframes(origin: { left: string; top: string; rotate: number; scale: number }) {
+  const x0 = parseFloat(origin.left) || 51;
+  const y0 = parseFloat(origin.top) || 86;
+  const cx = 50;
+  const cy = 49.5;
+  const startAngle = Math.atan2((y0 - cy) / 0.88, x0 - cx);
+  const startRadius = Math.max(24, Math.hypot(x0 - cx, (y0 - cy) / 0.88));
+  const steps = 8;
+  const left: string[] = [];
+  const top: string[] = [];
+  const scale: number[] = [];
+  const rotate: number[] = [];
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const radiusEase = Math.pow(1 - t, 1.32);
+    const r = startRadius * radiusEase;
+    const theta = startAngle - t * Math.PI * 1.75;
+    left.push(`${(cx + r * Math.cos(theta)).toFixed(2)}%`);
+    top.push(`${(cy + r * 0.88 * Math.sin(theta)).toFixed(2)}%`);
+    const s = i === 0 ? origin.scale : i === steps ? 1.04 : 1.18 + Math.sin(t * Math.PI) * 0.36;
+    scale.push(Number(s.toFixed(3)));
+    rotate.push(Math.round(origin.rotate - t * 720));
+  }
+
+  return { left, top, scale, rotate };
+}
+
+function buildPlayArcKeyframes(origin: { left: string; top: string; rotate: number; scale: number }) {
+  const x0 = parseFloat(origin.left) || 51;
+  const y0 = parseFloat(origin.top) || 86;
+  const mx = 50 + (x0 - 50) * 0.44 + (x0 <= 50 ? 6 : -6);
+  const my = 49.5 + (y0 - 49.5) * 0.44 - 7;
+  return {
+    left: [origin.left, `${mx.toFixed(1)}%`, "50%"],
+    top: [origin.top, `${my.toFixed(1)}%`, "49.5%"],
+    scale: [origin.scale, 1.15, 1],
+    rotate: [origin.rotate, origin.rotate * 0.35 + 14, 0],
+  };
+}
+
+const WIN_BURST_COLORS = ["#ffe44d", "#ff4757", "#2e8bff", "#2ed573", "#ffa502", "#ffffff"];
+
+function WinImpactBurst({ color, winnerName, isLocalWinner }: { color: Color; winnerName: string; isLocalWinner: boolean }) {
+  const sparks = useMemo(
+    () =>
+      Array.from({ length: 18 }, (_, i) => {
+        const angle = (i / 18) * Math.PI * 2 + (i % 2 === 0 ? 0.08 : -0.08);
+        const dist = 125 + (i % 3) * 48;
+        return {
+          id: i,
+          tx: Math.cos(angle) * dist,
+          ty: Math.sin(angle) * dist * 0.82,
+          rot: (i * 47) % 360,
+          color: WIN_BURST_COLORS[i % WIN_BURST_COLORS.length],
+          size: 8 + (i % 3) * 4,
+          delay: (i % 4) * 0.025,
+        };
+      }),
+    [],
+  );
+
+  return (
+    <div className={`win-impact-burst color-${color}`} aria-hidden="true">
+      <div className="win-sunburst-rays" />
+      <motion.div
+        className="win-shockwave ring-outer"
+        initial={{ scale: 0.25, opacity: 0.98 }}
+        animate={{ scale: 2.9, opacity: 0 }}
+        transition={{ duration: 0.85, ease: [0.16, 1, 0.3, 1] }}
+      />
+      <motion.div
+        className="win-shockwave ring-inner"
+        initial={{ scale: 0.2, opacity: 1 }}
+        animate={{ scale: 2.15, opacity: 0 }}
+        transition={{ duration: 0.62, delay: 0.06, ease: [0.16, 1, 0.3, 1] }}
+      />
+      {sparks.map((spark) => (
+        <motion.span
+          key={spark.id}
+          className="win-burst-particle"
+          style={{
+            background: spark.color,
+            width: spark.size,
+            height: spark.id % 2 === 0 ? spark.size : spark.size * 0.55,
+          }}
+          initial={{ x: 0, y: 0, scale: 0.2, rotate: 0, opacity: 1 }}
+          animate={{ x: spark.tx, y: spark.ty, scale: [0.4, 1.25, 0.8], rotate: spark.rot, opacity: [1, 1, 0] }}
+          transition={{ duration: 0.88, delay: spark.delay, ease: [0.16, 1, 0.3, 1] }}
+        />
+      ))}
+      <motion.div
+        className="win-slam-banner"
+        initial={{ scale: 0.35, y: 18, opacity: 0, rotate: -6 }}
+        animate={{ scale: [0.35, 1.14, 1], y: -76, opacity: [0, 1, 1], rotate: -2 }}
+        transition={{ duration: 0.52, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <Crown size={20} fill="currentColor" />
+        <span>{isLocalWinner ? "YOU WIN!" : `${winnerName.toUpperCase()} WINS!`}</span>
+      </motion.div>
+    </div>
+  );
+}
+
+function VictoryModal({
+  winner,
+  localPlayer,
+  totalPlayers,
+  isLocalWinner,
+  roundSeconds,
+  cardsPlayed,
+  onRematch,
+  onBack,
+}: {
+  winner?: UnoPlayer;
+  localPlayer?: UnoPlayer;
+  totalPlayers: number;
+  isLocalWinner: boolean;
+  roundSeconds: number;
+  cardsPlayed: number;
+  onRematch: () => void;
+  onBack: () => void;
+}) {
+  const isLocalEliminated = !!localPlayer?.eliminated;
+  const localPlacement = isLocalWinner ? 1 : localPlayer?.placement;
+  const isMercyVictory = !!winner && winner.hand.length > 0;
+  const confetti = useMemo(
+    () =>
+      Array.from({ length: 26 }, (_, i) => ({
+        id: i,
+        left: `${(i * 3.9 + (i % 3) * 2) % 98}%`,
+        delay: (i % 7) * 0.14,
+        duration: 2.3 + (i % 5) * 0.35,
+        drift: (i % 2 === 0 ? 1 : -1) * (24 + (i % 4) * 14),
+        rotate: (i % 2 === 0 ? 1 : -1) * (240 + (i % 3) * 120),
+        color: WIN_BURST_COLORS[i % WIN_BURST_COLORS.length],
+        w: 8 + (i % 3) * 3,
+        h: 14 + (i % 3) * 5,
+      })),
+    [],
+  );
+
+  return (
+    <motion.div
+      className="uno-modal-backdrop win-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.32 }}
+    >
+      <div className="victory-confetti-layer" aria-hidden="true">
+        {confetti.map((piece) => (
+          <motion.span
+            key={piece.id}
+            className="victory-confetti-piece"
+            style={{
+              left: piece.left,
+              width: piece.w,
+              height: piece.h,
+              background: piece.color,
+            }}
+            initial={{ y: "-8vh", x: 0, rotate: 0, opacity: 0.95 }}
+            animate={{ y: "108vh", x: piece.drift, rotate: piece.rotate, opacity: [0.95, 1, 0.7] }}
+            transition={{
+              duration: piece.duration,
+              delay: piece.delay,
+              repeat: Infinity,
+              ease: "linear",
+            }}
+          />
+        ))}
+      </div>
+
+      <motion.section
+        className={`uno-win-card ${isLocalWinner ? "local-winner" : isLocalEliminated ? "local-eliminated" : ""}`}
+        initial={{ scale: 0.65, y: 36, opacity: 0 }}
+        animate={{ scale: 1, y: 0, opacity: 1 }}
+        transition={{ type: "spring", stiffness: 280, damping: 20 }}
+      >
+        <div className="win-card-halo" aria-hidden="true" />
+        <div className="win-crown-badge">
+          <motion.div
+            className="win-crown-float"
+            animate={{ y: [0, -5, 0], rotate: [-4, 4, -4] }}
+            transition={{ duration: 2.1, repeat: Infinity, ease: "easeInOut" }}
+          >
+            <Crown size={26} fill="currentColor" />
+          </motion.div>
+          <div className="win-winner-avatar">{winner?.avatar ?? "\u{1F3C6}"}</div>
+        </div>
+        <span className="win-ribbon">
+          {isLocalWinner ? "VICTORY" : isLocalEliminated ? "MERCY KNOCKOUT" : "ROUND COMPLETE"}
+        </span>
+        <h2>
+          {isLocalWinner
+            ? "You took the table!"
+            : isLocalEliminated
+              ? `Placed #${localPlacement ?? totalPlayers} (Last)`
+              : `${winner?.name || "A player"} wins!`}
+        </h2>
+        <p>
+          {isLocalWinner
+            ? isMercyVictory
+              ? "Last player standing — rivals exceeded 24 cards!"
+              : "Clean finish — your final card slammed the table."
+            : isLocalEliminated
+              ? `You held more than ${MERCY_HAND_LIMIT} cards and are out of this round. ${winner?.name || "A rival"} won the table.`
+              : "The arena has a new champion. Ready for a rematch?"}
+        </p>
+        <div className="win-stats-row">
+          <div>
+            <small>TIME</small>
+            <strong>{formatTime(roundSeconds)}</strong>
+          </div>
+          <div>
+            <small>CARDS PLAYED</small>
+            <strong>{cardsPlayed}</strong>
+          </div>
+          {localPlacement && (
+            <div>
+              <small>YOUR PLACE</small>
+              <strong>{localPlacement === 1 ? "#1" : `#${localPlacement} LAST`}</strong>
+            </div>
+          )}
+        </div>
+        <div className="win-actions">
+          <motion.button whileHover={{ scale: 1.04 }} whileTap={{ scale: 0.96 }} className="help-ok" onClick={onRematch}>
+            <RotateCcw size={16} /> Play again
+          </motion.button>
+          <motion.button whileHover={{ scale: 1.04 }} whileTap={{ scale: 0.96 }} className="help-secondary" onClick={onBack}>
+            Back to home
+          </motion.button>
+        </div>
+      </motion.section>
+    </motion.div>
+  );
+}
+
+function GameBoard(props: GameBoardProps) {
+  const { game, profile, muted, setMuted, onBack, teamMode, roundStartedAt, dealPhase } = props;
+  const active = activePlayer(game);
+  const user = game.players.find((player) => player.id === profile.id)!;
+  const opponents = getOpponentSeats(game.players, profile.id);
+  const userSeatIndex = game.players.findIndex((player) => player.id === profile.id);
+  const partner = teamMode && game.players.length === 4 && userSeatIndex >= 0
+    ? game.players[(userSeatIndex + 2) % 4]
+    : null;
+  const isUserOut = !!user.eliminated;
+  const yourTurn = !isUserOut && active.id === profile.id && game.status === "playing";
+  const canCallUno = !isUserOut && canDeclareUno(game, profile.id);
+  const pendingWildCard = props.selectedCard ?? (game.pendingColorSelection?.playerId === profile.id
+    ? game.discardPile.find((item) => item.id === game.pendingColorSelection?.cardId) ?? null
+    : null);
+  const handCenter = (user.hand.length - 1) / 2;
+  const flightIsDraw = props.cardFlight?.kind === "draw";
+  const flightIsWin = props.cardFlight?.kind === "win";
+  const [roundSeconds, setRoundSeconds] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [chatMessage, setChatMessage] = useState("");
+  const [actionToast, setActionToast] = useState("");
+  const [winStage, setWinStage] = useState<"idle" | "flight" | "impact" | "modal">("idle");
+  const [tableSlamShake, setTableSlamShake] = useState(false);
+  const [landRipple, setLandRipple] = useState<{ id: number; color: Color; isWin: boolean } | null>(null);
+  const prevHistoryLenRef = useRef(game.playedHistory.length);
+  const rippleIdRef = useRef(0);
+  const onTimeoutRef = useRef(props.onTimeout);
+  onTimeoutRef.current = props.onTimeout;
+  const turnKey = `${active.id}-${game.playedHistory.length}-${game.drawnCardId ?? ""}-${game.pendingColorSelection?.cardId ?? ""}-${game.pendingDraw}-${game.lastAction}`;
+  const playOrigin = seatOriginCoords(props.cardFlight?.sourceId, game, profile.id);
+  const winFlightKeys = useMemo(() => buildCircularWinKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
+  const playArcKeys = useMemo(() => buildPlayArcKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
+  const winner = game.players.find((player) => player.id === game.winnerId);
+
+  useEffect(() => {
+    setRoundSeconds(0);
+  }, [roundStartedAt]);
+
+  useEffect(() => {
+    if (!roundStartedAt || game.status === "won") return;
+    const timer = window.setInterval(() => {
+      setRoundSeconds(Math.floor((Date.now() - roundStartedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [roundStartedAt, game.status]);
+
+  useEffect(() => {
+    if (game.status !== "playing" || dealPhase) return;
+    const timeout = window.setTimeout(() => onTimeoutRef.current(), TURN_TIMEOUT_MS);
+    return () => window.clearTimeout(timeout);
+  }, [turnKey, game.status, dealPhase]);
+
+  useEffect(() => {
+    const prevLen = prevHistoryLenRef.current;
+    const nextLen = game.playedHistory.length;
+    prevHistoryLenRef.current = nextLen;
+    if (nextLen <= prevLen || game.status === "won") return;
+    const delayMs = props.cardFlight?.kind === "play" ? 420 : 60;
+    const impactTimer = window.setTimeout(() => {
+      setLandRipple({ id: ++rippleIdRef.current, color: game.currentColor, isWin: false });
+    }, delayMs);
+    return () => window.clearTimeout(impactTimer);
+  }, [game.playedHistory.length, game.currentColor, game.status, props.cardFlight?.kind]);
+
+  useEffect(() => {
+    if (game.status !== "won") {
+      setWinStage("idle");
+      setTableSlamShake(false);
+      return;
+    }
+    const hasWinFlight = props.cardFlight?.kind === "win";
+    const impactDelay = hasWinFlight ? 670 : 120;
+    const modalDelay = hasWinFlight ? 1750 : 1380;
+    setWinStage(hasWinFlight ? "flight" : "impact");
+
+    const impactTimer = window.setTimeout(() => {
+      setWinStage("impact");
+      setTableSlamShake(true);
+      setLandRipple({ id: ++rippleIdRef.current, color: game.currentColor, isWin: true });
+    }, impactDelay);
+
+    const shakeStopTimer = window.setTimeout(() => {
+      setTableSlamShake(false);
+    }, impactDelay + 560);
+
+    const modalTimer = window.setTimeout(() => {
+      setWinStage("modal");
+    }, modalDelay);
+
+    return () => {
+      window.clearTimeout(impactTimer);
+      window.clearTimeout(shakeStopTimer);
+      window.clearTimeout(modalTimer);
+    };
+  }, [game.status, game.winnerId, roundStartedAt]);
+
+  useEffect(() => {
+    if (!game.lastAction || (game.playedHistory.length <= 1 && game.lastAction.startsWith("The arena is live"))) return;
+    setActionToast(game.lastAction);
+    const timer = window.setTimeout(() => setActionToast(""), 2400);
+    return () => window.clearTimeout(timer);
+  }, [game.lastAction, game.playedHistory.length]);
+
+  useEffect(() => {
+    if (!chatMessage) return;
+    const timer = window.setTimeout(() => setChatMessage(""), 2100);
+    return () => window.clearTimeout(timer);
+  }, [chatMessage]);
+
+  const sendQuickChat = (message: string) => {
+    setChatMessage(message);
+    setChatOpen(false);
+  };
+
+  const recentDiscards = game.playedHistory.slice(-3);
+  const hideLatestWhileFlying = props.cardFlight?.kind === "win" || (props.cardFlight?.kind === "play" && winStage !== "modal");
+  const visibleDiscards = hideLatestWhileFlying && recentDiscards.length > 1
+    ? recentDiscards.slice(0, -1)
+    : recentDiscards;
+
+  return (
+    <main className={"uno-game-screen" + (partner ? " team-mode" : "") + (tableSlamShake ? " table-slam-shake" : "")}>
+      <div className="room-backdrop" aria-hidden="true" />
+      <div className="wood-table" aria-hidden="true" />
+      <header className="uno-hud">
+        <div className="round-clock" title="Round time">
+          <StopwatchIcon />
+          <strong>{formatTime(roundSeconds)}</strong>
+        </div>
+        <div className="hud-actions">
+          <button className="hud-icon" onClick={() => setSettingsOpen((open) => !open)} aria-label="Game settings" aria-expanded={settingsOpen}>
+            <GearIcon />
+          </button>
+          {settingsOpen && <div className="settings-menu">
+            <button onClick={() => { setMuted(!muted); setSettingsOpen(false); }}>{muted ? <Volume2 size={17} /> : <Mic size={17} />}{muted ? "Sound on" : "Mute sound"}</button>
+            <button onClick={() => { setHelpOpen(true); setSettingsOpen(false); }}><CircleHelp size={17} /> How to play</button>
+            <button onClick={onBack}><LogOut size={17} /> Leave table</button>
+          </div>}
+        </div>
+      </header>
+
+      <section className="uno-table-area">
+        <div className="opponents">
+          {opponents.map(({ player, seat }) => {
+            const isSeatOut = !!player.eliminated;
+            const isSeatActive = !isSeatOut && active.id === player.id && game.status === "playing";
+            const isSeatWinner = game.status === "won" && game.winnerId === player.id && winStage !== "idle";
+            const showVisibleHand = !isSeatOut && partner?.id === player.id;
+            return (
+              <div className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""}`} key={player.id}>
+                <div
+                  className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""}`}
+                  aria-hidden={!showVisibleHand}
+                  aria-label={showVisibleHand ? `${player.name}'s visible hand` : undefined}
+                >
+                  <div className="opponent-cards-plane">
+                    {!isSeatOut && (showVisibleHand
+                      ? player.hand.map((card, cardIndex) => (
+                          <div className="opponent-face-card" key={card.id} style={opponentCardTransform(cardIndex, player.hand.length, seat)}>
+                            <CardView card={card} small />
+                          </div>
+                        ))
+                      : Array.from({ length: player.hand.length }, (_, cardIndex) => (
+                          <CardBack key={player.id + "-" + cardIndex} style={opponentCardTransform(cardIndex, player.hand.length, seat)} />
+                        )))}
+                  </div>
+                </div>
+                <PlayerPill
+                  profile={player}
+                  active={isSeatActive || isSeatWinner}
+                  turnKey={turnKey}
+                  turnDurationSec={TURN_TIMEOUT_MS / 1000}
+                  count={player.hand.length}
+                  saidUno={player.saidUno}
+                  connected={player.connected !== false}
+                  eliminated={isSeatOut}
+                  placement={player.placement}
+                />
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="uno-draw-station">
+          {yourTurn && game.pendingDraw > 0 && <div className="draw-penalty-hint">DRAW +{game.pendingDraw}</div>}
+          <button
+            disabled={!canDraw(game, profile.id)}
+            className={"uno-draw-pile" + (yourTurn && canDraw(game, profile.id) ? " ready" : "")}
+            onClick={props.onDraw}
+            title={`Draw pile (${game.drawPile.length} cards left)`}
+            aria-label={game.pendingDraw ? "Draw " + game.pendingDraw + " penalty cards" : `Draw a card (${game.drawPile.length} left)`}
+          >
+            <span className="deck-thickness" aria-hidden="true" />
+            <span className="deck-top-face" aria-hidden="true">
+              <UnoCardBackArt />
+            </span>
+          </button>
+        </div>
+
+        <div className={"uno-discard-zone direction-" + (game.direction === 1 ? "clockwise" : "counterclockwise")}>
+          <DirectionOrbit direction={game.direction} color={game.currentColor} />
+          {landRipple && (
+            <motion.div
+              key={landRipple.id}
+              className={`discard-land-ripple color-${landRipple.color} ${landRipple.isWin ? "win-ripple" : ""}`}
+              initial={{ scale: 0.55, opacity: 0.92 }}
+              animate={{ scale: landRipple.isWin ? 2.15 : 1.48, opacity: 0 }}
+              transition={{ duration: landRipple.isWin ? 0.72 : 0.44, ease: [0.16, 1, 0.3, 1] }}
+            />
+          )}
+          <div className={`discard-wrap ${winStage === "impact" ? "win-landed" : ""}`}>
+            <div className="discard-stack">
+              {visibleDiscards.map((card, index) => {
+                const isLatest = index === visibleDiscards.length - 1;
+                const depth = visibleDiscards.length - 1 - index;
+                const tilt = isLatest ? 0 : (index % 2 === 0 ? -7 : 6) * depth;
+                const shiftX = isLatest ? 0 : (index % 2 === 0 ? -5 : 5) * depth;
+                const shiftY = isLatest ? 0 : 3 * depth;
+                return (
+                  <div
+                    key={card.id + "-" + index + "-" + visibleDiscards.length}
+                    className={"discard-history-card" + (isLatest ? " latest" : "")}
+                    style={{
+                      transform: `translate(-50%, -50%) translate(${shiftX}px, ${shiftY}px) rotate(${tilt}deg)`,
+                    }}
+                  >
+                    <motion.div
+                      initial={isLatest ? { scale: winStage === "impact" ? 1.24 : 0.92, opacity: 0.9 } : false}
+                      animate={{ scale: 1, opacity: 1 }}
+                      transition={{ type: "spring", stiffness: 360, damping: 20 }}
+                    >
+                      <CardView card={card} small />
+                    </motion.div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          {winStage === "impact" && (
+            <WinImpactBurst
+              color={game.currentColor}
+              winnerName={winner?.name || "Winner"}
+              isLocalWinner={game.winnerId === profile.id}
+            />
+          )}
+        </div>
+
+        <div className={"player-zone" + (isUserOut ? " player-out" : "")}>
+          <div className={"player-hand-row" + (user.hand.length >= 9 ? " crowded" : "")}>
+            <div className="self-badge">
+              <PlayerPill
+                profile={user}
+                active={yourTurn || (game.status === "won" && game.winnerId === profile.id && winStage !== "idle")}
+                turnKey={turnKey}
+                turnDurationSec={TURN_TIMEOUT_MS / 1000}
+                count={user.hand.length}
+                saidUno={user.saidUno}
+                eliminated={isUserOut}
+                placement={user.placement}
+                className="self-pill"
+              />
+            </div>
+            <div
+              className={`hand ${yourTurn ? "my-turn-hand" : ""}`}
+              style={{
+                "--hand-overlap": user.hand.length >= 13
+                  ? "clamp(-42px, -3.2vw, -30px)"
+                  : user.hand.length >= 9
+                    ? "clamp(-34px, -2.5vw, -22px)"
+                    : "clamp(-26px, -1.8vw, -16px)",
+              } as CSSProperties}
+            >
+              {isUserOut ? (
+                <div className="mercy-out-banner" role="status">
+                  <div className="mercy-out-copy">
+                    <span className="mercy-out-pill">#{user.placement ?? game.players.length} LAST &middot; KNOCKED OUT</span>
+                    <strong>Over {MERCY_HAND_LIMIT} cards in hand</strong>
+                    <small>You are out of this round. Remaining players continue to the finish.</small>
+                  </div>
+                  <div className="mercy-out-actions">
+                    <button className="help-ok" onClick={props.onRematch}><RotateCcw size={14} /> Play again</button>
+                    <button className="help-secondary" onClick={onBack}>Back to home</button>
+                  </div>
+                </div>
+              ) : (
+                <AnimatePresence>
+                  {user.hand.map((card, index) => {
+                    const spreadDeg = user.hand.length >= 11 ? 1.2 : user.hand.length >= 9 ? 1.55 : 2.0;
+                    const archLift = Math.pow(Math.abs(index - handCenter), 1.35) * (user.hand.length >= 11 ? 1.5 : 2.2);
+                    return (
+                      <motion.div
+                        key={card.id}
+                        layout
+                        initial={{ opacity: 1, y: 0 }}
+                        animate={{ opacity: 1, y: archLift, rotate: (index - handCenter) * spreadDeg }}
+                        exit={{ opacity: 0, scale: 0.7, y: -18, transition: { duration: 0.16 } }}
+                        transition={{ type: "spring", stiffness: 250, damping: 22, delay: index * 0.01 }}
+                        style={{ zIndex: index + 1 }}
+                      >
+                        <CardView card={card} playable={yourTurn && canPlay(card, game, profile.id)} onClick={() => props.onPlay(card)} />
+                      </motion.div>
+                    );
+                  })}
+                </AnimatePresence>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="game-chat-area">
+          {chatOpen && <div className="quick-chat-menu">{["Nice move!", "Oops!", "Good game!", "UNO!"].map((message) => <button key={message} onClick={() => sendQuickChat(message)}>{message}</button>)}</div>}
+          <button className="game-chat-button" onClick={() => setChatOpen((open) => !open)} aria-label="Quick chat">
+            <SmileyChatIcon />
+            <span>Chat</span>
+          </button>
+        </div>
+
+        {canEndTurn(game, profile.id) && (
+          <button className="end-turn-button" onClick={props.onEndTurn}>Keep &amp; End turn</button>
+        )}
+
+        <button className={"uno-call-button" + (canCallUno ? " call-ready" : "")} onClick={props.onUno} disabled={!canCallUno} aria-label="Call UNO">
+          <span className="uno-call-halo" aria-hidden="true" />
+          <UnoCallButtonArt />
+        </button>
+
+        {props.cardFlight && <AnimatePresence>
+          <motion.div
+            key={props.cardFlight.id}
+            className={"uno-card-flight " + (flightIsDraw ? "draw-flight" : flightIsWin ? "win-flight" : "play-flight")}
+            initial={flightIsDraw
+              ? { left: "var(--draw-pile-x)", top: "var(--draw-pile-y)", x: "-50%", y: "-50%", scale: 0.7, rotate: 8, opacity: 0 }
+              : { left: playOrigin.left, top: playOrigin.top, x: "-50%", y: "-50%", scale: playOrigin.scale, rotate: playOrigin.rotate, opacity: 0.95 }}
+            animate={flightIsDraw
+              ? { left: "51%", top: "86%", x: "-50%", y: "-50%", scale: 0.74, rotate: 0, opacity: 1 }
+              : flightIsWin
+                ? { ...winFlightKeys, x: "-50%", y: "-50%", opacity: 1 }
+                : { ...playArcKeys, x: "-50%", y: "-50%", opacity: 1 }}
+            exit={flightIsDraw ? { top: "88%", scale: 0.62, opacity: 0 } : { scale: 1.06, opacity: 0 }}
+            transition={flightIsWin
+              ? { duration: 0.68, ease: [0.32, 0.08, 0.24, 1] }
+              : { duration: 0.52, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <CardView card={props.cardFlight.card} small />
+          </motion.div>
+        </AnimatePresence>}
+        <DrawCardFlights flights={props.drawFlights} game={game} profileId={profile.id} />
+        <GameActionEffects game={game} profileId={profile.id} />
+
+        {(props.notice || chatMessage || actionToast) && (
+          <motion.div className="table-toast" initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }}>
+            {chatMessage || props.notice || actionToast}
+          </motion.div>
+        )}
+        {helpOpen && <div className="uno-modal-backdrop" onClick={() => setHelpOpen(false)}><section className="uno-help-card" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setHelpOpen(false)} aria-label="Close help"><X size={18} /></button><span className="section-kicker">QUICK RULES</span><h2>Match the card.</h2><p>Play a card that matches the color, number, or symbol on the pile. Wild PICK lets you choose a color so the next player draws until they get that color. Holding more than {MERCY_HAND_LIMIT} cards knocks you out in last place.</p><button className="help-ok" onClick={() => setHelpOpen(false)}>Got it</button></section></div>}
+        {game.status === "won" && winStage === "modal" && (
+          <VictoryModal
+            winner={winner}
+            localPlayer={user}
+            totalPlayers={game.players.length}
+            isLocalWinner={game.winnerId === profile.id}
+            roundSeconds={roundSeconds}
+            cardsPlayed={game.playedHistory.length}
+            onRematch={props.onRematch}
+            onBack={onBack}
+          />
+        )}
+        <AnimatePresence>
+          {pendingWildCard && (
+            <WildColorWheel card={pendingWildCard} rules={game.rules} onChoose={props.chooseColor} />
+          )}
+        </AnimatePresence>
+      </section>
+    </main>
+  );
+}
+
+function DrawCardFlights({ flights, game, profileId }: { flights: CardFlight[]; game: GameState; profileId: string }) {
+  const opponents = getOpponentSeats(game.players, profileId);
+  const opponentTargets: Record<1 | 2 | 3, { left: string; top: string }> = {
+    1: { left: "58%", top: "13.5%" },
+    2: { left: "21%", top: "53%" },
+    3: { left: "79%", top: "53%" },
+  };
+
+  return <div className="draw-flight-layer" aria-hidden="true">
+    <AnimatePresence>
+      {flights.map((flight) => {
+        const isSelf = flight.targetId === profileId;
+        const opponent = opponents.find(({ player }) => player.id === flight.targetId);
+        let target: { left: string; top: string };
+        if (isSelf) target = { left: "51%", top: "86%" };
+        else if (opponent) target = opponentTargets[opponent.seat];
+        else return null;
+        const showFront = isSelf && flight.kind !== "deal";
+        return <motion.div
+          key={flight.id}
+          className={`uno-card-flight draw-flight ${isSelf ? "draw-to-self" : "draw-to-opponent"}`}
+          initial={{ left: "var(--draw-pile-x)", top: "var(--draw-pile-y)", x: "-50%", y: "-50%", scale: 0.68, rotate: -14, opacity: 0 }}
+          animate={{ ...target, x: "-50%", y: "-50%", scale: isSelf ? 0.65 : 0.36, rotate: 0, opacity: 1 }}
+          exit={{ scale: 0.2, opacity: 0 }}
+          transition={{ duration: 0.56, delay: flight.delay ?? 0, ease: [0.22, 1, 0.36, 1] }}
+        >
+          {showFront ? <CardView card={flight.card} small /> : <CardBack className="flight-card-back" />}
+        </motion.div>;
+      })}
+    </AnimatePresence>
+  </div>;
+}
+
+function GameActionEffects({ game, profileId }: { game: GameState; profileId: string }) {
+  const lastCard = game.playedHistory[game.playedHistory.length - 1];
+  const [effectCard, setEffectCard] = useState<Card | null>(null);
+
+  useEffect(() => {
+    const actionKinds = ["skip", "skipAll", "drawAll", "drawPile", "reverse", "draw2", "draw4", "wild4", "draw6", "draw10"];
+    if (!lastCard || !game.lastPlayerId || game.status === "won" || game.pendingColorSelection || !actionKinds.includes(lastCard.kind)) {
+      setEffectCard(null);
+      return;
+    }
+    setEffectCard(lastCard);
+    const timer = window.setTimeout(() => setEffectCard(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [lastCard?.id, game.lastPlayerId, game.status, game.pendingColorSelection]);
+
+  const isCurrentEffect = !!effectCard && effectCard.id === lastCard?.id && !!game.lastPlayerId && game.status === "playing";
+  const playerCount = game.players.length;
+  const actorIndex = isCurrentEffect ? game.players.findIndex((player) => player.id === game.lastPlayerId) : -1;
+  const actorPlayer = actorIndex >= 0 ? game.players[actorIndex] : undefined;
+  let targetIndex = -1;
+  if (actorIndex >= 0 && playerCount > 0) {
+    for (let step = 1; step <= playerCount; step++) {
+      const candidateIdx = (actorIndex + game.direction * step + playerCount * 2) % playerCount;
+      const candidate = game.players[candidateIdx];
+      if (!candidate.eliminated || game.lastAction.includes(candidate.name)) {
+        targetIndex = candidateIdx;
+        break;
+      }
+    }
+    if (targetIndex < 0) targetIndex = (actorIndex + game.direction + playerCount) % playerCount;
+  }
+  const targetPlayer = targetIndex >= 0 ? game.players[targetIndex] : undefined;
+  const targetSeat = targetPlayer
+    ? getOpponentSeats(game.players, profileId).find(({ player }) => player.id === targetPlayer.id)?.seat
+    : undefined;
+  const seat = targetPlayer?.id === profileId ? "self" : targetSeat ?? -1;
+  const isDrawAction = !!effectCard && ["draw2", "draw4", "wild4", "draw6", "draw10"].includes(effectCard.kind);
+  const drawLabel = effectCard?.kind === "draw2" ? "+2" : effectCard?.kind === "draw6" ? "+6" : effectCard?.kind === "draw10" ? "+10" : "+4";
+
+  return <div className="game-action-effects" aria-hidden="true">
+    <AnimatePresence>
+      {isCurrentEffect && effectCard?.kind === "skip" && targetPlayer && <motion.div
+        key={`skip-${effectCard.id}`}
+        className={`skip-effect seat-${seat} ${effectCard.color}`}
+        initial={{ opacity: 0, scale: 0.55, y: 12 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.7, y: -16 }}
+        transition={{ duration: 0.28 }}
+      >
+        <span className="skip-symbol">{"\u2298"}</span>
+        <small>{targetPlayer.name}</small>
+        <b>SKIPPED</b>
+      </motion.div>}
+      {isCurrentEffect && effectCard?.kind === "drawPile" && targetPlayer && <motion.div
+        key={`pick-${effectCard.id}`}
+        className={`skip-effect draw-pop seat-${seat} ${game.currentColor}`}
+        initial={{ opacity: 0, scale: 0.45, y: 14 }}
+        animate={{ opacity: 1, scale: [0.45, 1.15, 1], y: 0 }}
+        exit={{ opacity: 0, scale: 0.7, y: -16 }}
+        transition={{ duration: 0.34 }}
+      >
+        <span className="skip-symbol draw-pop-num pick-pop-label">PICK</span>
+        <small>{targetPlayer.name}</small>
+        <b>{`UNTIL ${game.currentColor.toUpperCase()}`}</b>
+      </motion.div>}
+      {isCurrentEffect && isDrawAction && targetPlayer && <motion.div
+        key={`draw-${effectCard.id}`}
+        className={`skip-effect draw-pop seat-${seat} ${game.currentColor}`}
+        initial={{ opacity: 0, scale: 0.45, y: 14 }}
+        animate={{ opacity: 1, scale: [0.45, 1.15, 1], y: 0 }}
+        exit={{ opacity: 0, scale: 0.7, y: -16 }}
+        transition={{ duration: 0.34 }}
+      >
+        <span className="skip-symbol draw-pop-num">{drawLabel}</span>
+        <small>{targetPlayer.name}</small>
+        <b>{game.pendingDraw > 0 ? "STACK OR DRAW" : "CARDS"}</b>
+      </motion.div>}
+      {isCurrentEffect && effectCard?.kind === "reverse" && <motion.div
+        key={`rev-${effectCard.id}`}
+        className="reverse-effect"
+        initial={{ opacity: 0, scale: 0.6, rotate: -90 }}
+        animate={{ opacity: 1, scale: 1, rotate: 0 }}
+        exit={{ opacity: 0, scale: 0.7, rotate: 90 }}
+        transition={{ duration: 0.35 }}
+      >
+        <span>{"\u21bb"}</span>
+        <small>REVERSED</small>
+      </motion.div>}
+      {isCurrentEffect && effectCard?.kind === "skipAll" && <motion.div
+        key={`skipall-${effectCard.id}`}
+        className="reverse-effect"
+        initial={{ opacity: 0, scale: 0.6, rotate: -60 }}
+        animate={{ opacity: 1, scale: 1, rotate: 0 }}
+        exit={{ opacity: 0, scale: 0.7 }}
+        transition={{ duration: 0.32 }}
+      >
+        <span>{"\u21bb"}</span>
+        <small>{actorPlayer ? `${actorPlayer.name} PLAYS AGAIN` : "SKIP ALL"}</small>
+      </motion.div>}
+      {isCurrentEffect && effectCard?.kind === "drawAll" && <motion.div
+        key={`alldrop-${effectCard.id}`}
+        className="reverse-effect all-drop-effect"
+        initial={{ opacity: 0, scale: 0.6, y: 10 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.7 }}
+        transition={{ duration: 0.32 }}
+      >
+        <span>ALL DROP</span>
+        <small>{actorPlayer ? `${actorPlayer.name} DROPPED ${game.currentColor.toUpperCase()}` : "COLOR CLEARED"}</small>
+      </motion.div>}
+    </AnimatePresence>
+  </div>;
+}
+
+
