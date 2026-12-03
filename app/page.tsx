@@ -589,9 +589,23 @@ function UnoCardBackArt() {
   );
 }
 
-function CardBack({ className = "", style }: { className?: string; style?: CSSProperties }) {
+function CardBack({ className = "", style, onClick }: { className?: string; style?: CSSProperties; onClick?: () => void }) {
   return (
-    <div className={`uno-card-back ${className}`} style={style} aria-hidden="true">
+    <div
+      className={`uno-card-back ${onClick ? "admin-card-trigger" : ""} ${className}`}
+      style={style}
+      onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={onClick ? (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onClick();
+        }
+      } : undefined}
+      aria-hidden={!onClick}
+      aria-label={onClick ? "Toggle opponent cards" : undefined}
+    >
       <UnoCardBackArt />
     </div>
   );
@@ -712,6 +726,8 @@ function PlayerPill({
   connected = true,
   eliminated = false,
   placement,
+  peekActive = false,
+  onClick,
   className = "",
 }: {
   profile: Profile;
@@ -724,11 +740,22 @@ function PlayerPill({
   connected?: boolean;
   eliminated?: boolean;
   placement?: number;
+  peekActive?: boolean;
+  onClick?: () => void;
   className?: string;
 }) {
   return (
     <div
-      className={`game-player-pill ${active && !eliminated ? "active" : ""} ${eliminated ? "eliminated" : ""} ${className}`}
+      className={`game-player-pill ${active && !eliminated ? "active" : ""} ${eliminated ? "eliminated" : ""} ${onClick ? "peek-clickable" : ""} ${peekActive ? "peek-active" : ""} ${className}`}
+      onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={onClick ? (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onClick();
+        }
+      } : undefined}
       title={
         eliminated
           ? `${profile.name} (Out · #${placement ?? "Last"})`
@@ -2994,21 +3021,27 @@ function GameBoard(props: GameBoardProps) {
   const [renameInput, setRenameInput] = useState(profile.name);
   const [renameError, setRenameError] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
-  const [adminVision, setAdminVision] = useState(true);
+  const [revealedOpponentIds, setRevealedOpponentIds] = useState<string[]>([]);
   const [deckPickerOpen, setDeckPickerOpen] = useState(false);
   const clockTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
-  const prevAdminAccessRef = useRef(props.adminAccess);
   const prevHistoryLenRef = useRef(game.playedHistory.length);
   const rippleIdRef = useRef(0);
   const onTimeoutRef = useRef(props.onTimeout);
   onTimeoutRef.current = props.onTimeout;
 
   useEffect(() => {
-    if (!prevAdminAccessRef.current && props.adminAccess) {
-      setAdminVision(true);
-    }
-    prevAdminAccessRef.current = props.adminAccess;
-  }, [props.adminAccess]);
+    setRevealedOpponentIds([]);
+  }, [props.adminAccess, roundStartedAt]);
+
+  const toggleRevealOpponent = (playerId: string) => {
+    if (!props.adminAccess) return;
+    setRevealedOpponentIds((current) => (current.includes(playerId) ? [] : [playerId]));
+  };
+
+  const revealableOpponentIds = opponents
+    .filter(({ player }) => !player.eliminated && partner?.id !== player.id)
+    .map(({ player }) => player.id);
+  const activeRevealedCount = revealableOpponentIds.filter((id) => revealedOpponentIds.includes(id)).length;
 
   const handleClockClick = () => {
     const now = Date.now();
@@ -3142,12 +3175,12 @@ function GameBoard(props: GameBoardProps) {
             <div className="admin-hud-tools">
               <button
                 type="button"
-                className={"admin-tool-chip" + (adminVision ? " active" : "")}
-                onClick={() => setAdminVision((open) => !open)}
-                title={adminVision ? "Hide opponent cards" : "Show all opponent cards"}
+                className={"admin-tool-chip" + (activeRevealedCount > 0 ? " active" : "")}
+                onClick={() => setRevealedOpponentIds(activeRevealedCount > 0 ? [] : revealableOpponentIds)}
+                title={activeRevealedCount > 0 ? "Hide revealed opponent cards" : "Show all opponent cards (or tap a player to peek just them)"}
               >
-                {adminVision ? <Eye size={14} /> : <EyeOff size={14} />}
-                <span>{adminVision ? "All Cards On" : "All Cards Off"}</span>
+                {activeRevealedCount > 0 ? <EyeOff size={14} /> : <Eye size={14} />}
+                <span>{activeRevealedCount > 0 ? "Hide Cards" : "Show All"}</span>
               </button>
               <button
                 type="button"
@@ -3179,24 +3212,35 @@ function GameBoard(props: GameBoardProps) {
             const isSeatOut = !!player.eliminated;
             const isSeatActive = !isSeatOut && active.id === player.id && game.status === "playing";
             const isSeatWinner = game.status === "won" && game.winnerId === player.id && winStage !== "idle";
-            const isAdminRevealed = !isSeatOut && props.adminAccess && adminVision;
+            const canTogglePeek = props.adminAccess && !isSeatOut && partner?.id !== player.id;
+            const isAdminRevealed = canTogglePeek && revealedOpponentIds.includes(player.id);
             const showVisibleHand = (!isSeatOut && partner?.id === player.id) || isAdminRevealed;
+            const handlePeekClick = canTogglePeek ? () => toggleRevealOpponent(player.id) : undefined;
             return (
               <div className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""}`} key={player.id}>
                 <div
-                  className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""} ${isAdminRevealed ? "admin-visible-hand" : ""}`}
-                  aria-hidden={!showVisibleHand}
+                  className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""} ${isAdminRevealed ? "admin-visible-hand" : ""} ${canTogglePeek ? "admin-peekable" : ""}`}
+                  aria-hidden={!showVisibleHand && !canTogglePeek}
                   aria-label={showVisibleHand ? `${player.name}'s visible hand` : undefined}
                 >
                   <div className="opponent-cards-plane">
                     {!isSeatOut && (showVisibleHand
                       ? player.hand.map((card, cardIndex) => (
-                          <div className="opponent-face-card" key={card.id} style={opponentCardTransform(cardIndex, player.hand.length, seat)}>
+                          <div
+                            className="opponent-face-card"
+                            key={card.id}
+                            style={opponentCardTransform(cardIndex, player.hand.length, seat)}
+                            onClick={handlePeekClick}
+                          >
                             <CardView card={card} small />
                           </div>
                         ))
                       : Array.from({ length: player.hand.length }, (_, cardIndex) => (
-                          <CardBack key={player.id + "-" + cardIndex} style={opponentCardTransform(cardIndex, player.hand.length, seat)} />
+                          <CardBack
+                            key={player.id + "-" + cardIndex}
+                            style={opponentCardTransform(cardIndex, player.hand.length, seat)}
+                            onClick={handlePeekClick}
+                          />
                         )))}
                   </div>
                 </div>
@@ -3210,6 +3254,8 @@ function GameBoard(props: GameBoardProps) {
                   connected={player.connected !== false}
                   eliminated={isSeatOut}
                   placement={player.placement}
+                  peekActive={isAdminRevealed}
+                  onClick={handlePeekClick}
                 />
               </div>
             );

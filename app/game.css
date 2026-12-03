@@ -2204,6 +2204,29 @@
   transform: rotateX(24deg) rotateZ(22deg);
 }
 
+.uno-game-screen .opponent-cards.admin-peekable .uno-card-back,
+.uno-game-screen .opponent-cards.admin-peekable .opponent-face-card {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.uno-game-screen .opponent-cards.admin-peekable .uno-card-back:hover,
+.uno-game-screen .opponent-cards.admin-peekable .opponent-face-card:hover {
+  filter: brightness(1.08) drop-shadow(0 0 10px rgba(255, 224, 102, 0.72));
+}
+
+.uno-game-screen .game-player-pill.peek-clickable {
+  cursor: pointer;
+}
+
+.uno-game-screen .game-player-pill.peek-clickable:hover .game-avatar {
+  box-shadow: 0 0 0 2.5px rgba(255, 226, 118, 0.85), 0 8px 16px rgba(46, 12, 5, 0.45);
+}
+
+.uno-game-screen .game-player-pill.peek-active .game-avatar {
+  box-shadow: 0 0 0 3px #ffe566, 0 0 18px rgba(255, 225, 92, 0.75);
+}
+
 .uno-game-screen .seat-2 .opponent-face-card .uno-card,
 .uno-game-screen .seat-3 .opponent-face-card .uno-card {
   width: clamp(50px, 4.5vw, 66px);
