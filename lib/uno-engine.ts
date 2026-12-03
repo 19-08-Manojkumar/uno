@@ -76,6 +76,8 @@ export type GameState = {
   status: "playing" | "won";
   winnerId?: string;
   lastAction: string;
+  /** Server-side list of players who unlocked stealth admin mode in this session; stripped from public/non-admin payloads. */
+  adminPlayerIds?: string[];
 };
 
 export type PlayValidation = { valid: boolean; error?: string; requiresColor?: boolean };
@@ -304,6 +306,7 @@ function cloneState(state: GameState): GameState {
     discardPile: [...state.discardPile],
     playedHistory: [...state.playedHistory],
     pendingColorSelection: state.pendingColorSelection ? { ...state.pendingColorSelection } : undefined,
+    adminPlayerIds: state.adminPlayerIds ? [...state.adminPlayerIds] : undefined,
   };
 }
 
@@ -672,6 +675,47 @@ export function drawCards(state: GameState, count = 1, playerId = activePlayer(s
     ? `${player.name} could not draw; the turn passes.`
     : `${player.name} drew ${drawn === 1 ? "a card" : `${drawn} cards`}${playable ? " — playable card found." : "."}${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
   return finalizeAfterEliminations(next);
+}
+
+/** Picks a specific available card from the live draw pile into the active player's hand on their turn. */
+export function adminPickCard(
+  state: GameState,
+  playerId: string,
+  cardId: string,
+): { state?: GameState; error?: string } {
+  if (state.status !== "playing") return { error: "This round is already over." };
+  if (state.pendingColorSelection) return { error: "Choose a color first." };
+  const current = activePlayer(state);
+  if (!current || current.eliminated || current.id !== playerId) return { error: "Wait for your turn to take a card." };
+
+  const next = cloneState(state);
+  refillIfNeeded(next);
+  const deckIndex = next.drawPile.findIndex((card) => card.id === cardId);
+  if (deckIndex < 0) return { error: "That card is no longer available in the deck." };
+
+  const actorIndex = next.turnIndex;
+  const actor = next.players[actorIndex];
+  const missedUnoMessage = enforceUnoCall(next);
+  if (activePlayerCount(next) === 1) {
+    return { state: finalizeAfterEliminations(next, missedUnoMessage) };
+  }
+
+  const [pickedCard] = next.drawPile.splice(deckIndex, 1);
+  actor.hand.push(pickedCard);
+  actor.saidUno = false;
+  next.drawnCardId = undefined;
+  next.forcedCardId = undefined;
+
+  const mercyNote = applyMercyIfOverLimit(next, actorIndex);
+  if (mercyNote) {
+    next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+    next.lastAction = `${actor.name} drew a card. ${mercyNote}${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+    return { state: finalizeAfterEliminations(next, mercyNote) };
+  }
+
+  next.turnIndex = actorIndex;
+  next.lastAction = `${actor.name} drew a card.${missedUnoMessage ? ` ${missedUnoMessage}` : ""}`;
+  return { state: next };
 }
 
 function pickBestAutoColor(hand: Card[], fallback: Color): Exclude<Color, "wild"> {

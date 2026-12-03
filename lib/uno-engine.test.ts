@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   activePlayer,
+  adminPickCard,
   canDeclareUno,
   canDraw,
   canEndTurn,
@@ -19,6 +20,14 @@ import {
   timeoutTurn,
   validatePlay,
 } from "./uno-engine";
+import { playerGameView, publicGameView } from "./online-game";
+import {
+  buildAdminCookieHeader,
+  isAdminSecretMatch,
+  isSessionAdmin,
+  signAdminToken,
+  verifyAdminToken,
+} from "./admin-auth";
 
 const players = [
   { id: "human", name: "Human", avatar: "H" },
@@ -651,5 +660,112 @@ describe("UNO engine and table rules", () => {
     expect(resolved.players[1].hand).toHaveLength(0);
     expect(resolved.status).toBe("playing");
     expect(activePlayer(resolved).id).toBe("guest");
+  });
+
+  it("lets an admin pick any specific card remaining in the deck and play immediately on their turn", () => {
+    const redSeven = card("pick-red-7", "red", "number", 7);
+    const wildPlusTen = card("pick-wild-10", "wild", "draw10");
+    const game = table({
+      count: 3,
+      color: "red",
+      rules: { draw10: true, stacking: true },
+      humanHand: [card("h-blue-2", "blue", "number", 2)],
+      botHand: [card("b-1", "green", "number", 1)],
+      guestHand: [card("g-1", "yellow", "number", 5)],
+      drawPile: [card("d-blue-9", "blue", "number", 9), redSeven, wildPlusTen],
+    });
+
+    const picked = adminPickCard(game, "human", redSeven.id);
+    expect(picked.error).toBeUndefined();
+    const stateAfterPick = picked.state!;
+    expect(stateAfterPick.players[0].hand.map((c) => c.id)).toEqual(["h-blue-2", redSeven.id]);
+    expect(stateAfterPick.drawPile.map((c) => c.id)).toEqual(["d-blue-9", wildPlusTen.id]);
+    expect(activePlayer(stateAfterPick).id).toBe("human");
+    expect(stateAfterPick.lastAction).toBe("Human drew a card.");
+    expect(canPlay(redSeven, stateAfterPick, "human")).toBe(true);
+
+    // Pick a +10 card as well and play it right away on the same turn.
+    const pickedTen = adminPickCard(stateAfterPick, "human", wildPlusTen.id).state!;
+    expect(pickedTen.players[0].hand.some((c) => c.id === wildPlusTen.id)).toBe(true);
+    const afterPlay = playCard(pickedTen, wildPlusTen.id, "blue", "human").state!;
+    expect(afterPlay.pendingDraw).toBe(10);
+    expect(afterPlay.currentColor).toBe("blue");
+  });
+
+  it("rejects deck picks out of turn or for cards missing from the deck and recycles discards when empty", () => {
+    const recycledTarget = card("recycled-red-9", "red", "number", 9);
+    const topCard = card("top-blue-5", "blue", "number", 5);
+    const game = table({
+      count: 2,
+      color: "blue",
+      humanHand: [card("h-1", "yellow", "number", 1)],
+      botHand: [card("b-1", "green", "number", 2)],
+      drawPile: [],
+    });
+    game.discardPile = [recycledTarget, topCard];
+
+    expect(adminPickCard(game, "bot", recycledTarget.id).error).toBe("Wait for your turn to take a card.");
+    expect(adminPickCard(game, "human", "nonexistent-id").error).toBe("That card is no longer available in the deck.");
+
+    const recycled = adminPickCard(game, "human", recycledTarget.id).state!;
+    expect(recycled.players[0].hand.map((c) => c.id)).toEqual(["h-1", recycledTarget.id]);
+    expect(recycled.discardPile).toEqual([topCard]);
+  });
+
+  it("filters opponent hands and drawPile for normal viewers while exposing them only when revealAll is enabled", () => {
+    const botCard = card("bot-secret-1", "red", "number", 6);
+    const deckCard = card("deck-secret-2", "wild", "wild4");
+    const game = table({
+      count: 3,
+      humanHand: [card("h-1", "blue", "number", 4)],
+      botHand: [botCard],
+      guestHand: [card("g-1", "green", "number", 8)],
+      drawPile: [deckCard],
+    });
+    game.adminPlayerIds = ["human"];
+
+    const pub = publicGameView(game);
+    expect("adminPlayerIds" in pub).toBe(false);
+    expect(pub.drawPile).toHaveLength(0);
+    expect(pub.players.every((p) => p.hand.length === 0)).toBe(true);
+
+    const botView = playerGameView(game, "bot", false, false);
+    expect("adminPlayerIds" in botView).toBe(false);
+    expect(botView.drawPile[0].id).toMatch(/^hidden-/);
+    expect(botView.players[0].hand[0].id).toMatch(/^hidden-/);
+    expect(botView.players[1].hand).toEqual([botCard]);
+
+    const adminView = playerGameView(game, "human", false, true);
+    expect("adminPlayerIds" in adminView).toBe(false);
+    expect(adminView.drawPile).toEqual([deckCard]);
+    expect(adminView.players[1].hand).toEqual([botCard]);
+  });
+
+  it("validates admin passphrase strictly from UNO_ADMIN_SECRET and binds signed session cookies to user id", () => {
+    const prev = process.env.UNO_ADMIN_SECRET;
+    try {
+      delete process.env.UNO_ADMIN_SECRET;
+      expect(isAdminSecretMatch("anything")).toBe(false);
+
+      const dynamicSecret = ["unit", "secret", "pass"].join("-");
+      process.env.UNO_ADMIN_SECRET = dynamicSecret;
+      expect(isAdminSecretMatch(dynamicSecret)).toBe(true);
+      expect(isAdminSecretMatch("NormalPlayerName")).toBe(false);
+
+      const token = signAdminToken("user-123");
+      expect(token).toBeTruthy();
+      expect(verifyAdminToken(token!, "user-123")).toBe(true);
+      expect(verifyAdminToken(token!, "other-user")).toBe(false);
+      expect(verifyAdminToken(token! + "tamper", "user-123")).toBe(false);
+
+      const cookieHeader = buildAdminCookieHeader("user-123", false);
+      expect(cookieHeader).toContain("HttpOnly");
+      expect(isSessionAdmin(cookieHeader, "user-123", [])).toBe(true);
+      expect(isSessionAdmin(cookieHeader, "other-user", [])).toBe(false);
+      expect(isSessionAdmin(null, "user-123", ["user-123"])).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.UNO_ADMIN_SECRET;
+      else process.env.UNO_ADMIN_SECRET = prev;
+    }
   });
 });

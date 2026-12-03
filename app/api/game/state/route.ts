@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { isSessionAdmin } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
 import { playerGameView } from "../../../../lib/online-game";
 import type { GameState } from "../../../../lib/uno-engine";
@@ -26,10 +27,14 @@ export async function GET(request: NextRequest) {
     .from("private_game_states").select("state").eq("session_id", session.id).single();
   if (stateError || !privateState?.state) return jsonError("The active game state is unavailable.", 404);
 
+  const canonical = privateState.state as GameState;
+  const isAdmin = isSessionAdmin(request.headers.get("cookie"), authorized.user.id, canonical.adminPlayerIds);
+
   return Response.json({
     sessionId: session.id,
     version: session.version,
     turnStartedAt: session.turn_started_at,
-    state: playerGameView(privateState.state as GameState, authorized.user.id, room.team_mode),
+    state: playerGameView(canonical, authorized.user.id, room.team_mode, isAdmin),
+    ...(isAdmin ? { adminAccess: true } : {}),
   });
 }

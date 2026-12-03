@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
+import { isSessionAdmin } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
 import { playerGameView, publicGameView } from "../../../../lib/online-game";
 import {
   activePlayer,
+  adminPickCard,
   canDeclareUno,
   canDraw,
   canEndTurn,
@@ -22,7 +24,7 @@ export const runtime = "nodejs";
 type ActionBody = {
   sessionId?: string;
   version?: number;
-  action?: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout";
+  action?: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout" | "admin_pick";
   cardId?: string;
   color?: Exclude<Color, "wild">;
 };
@@ -48,6 +50,7 @@ export async function POST(request: NextRequest) {
   if (stateError || !stored?.state) return jsonError("Game state is unavailable.", 404);
   const current = stored.state as GameState;
   const playerId = authorized.user.id;
+  const isAdmin = isSessionAdmin(request.headers.get("cookie"), playerId, current.adminPlayerIds);
   const active = activePlayer(current);
   let next: GameState = current;
 
@@ -59,6 +62,14 @@ export async function POST(request: NextRequest) {
       if (!canDraw(current, playerId)) return jsonError("You cannot draw right now.", 409);
       next = drawCards(current, 1, playerId);
       break;
+    case "admin_pick": {
+      if (!isAdmin) return jsonError("Unsupported game action.", 403);
+      if (!body.cardId) return jsonError("Choose a card from the deck.");
+      const result = adminPickCard(current, playerId, body.cardId);
+      if (!result.state) return jsonError(result.error || "That card is not available in the deck.", 409);
+      next = result.state;
+      break;
+    }
     case "play": {
       if (!body.cardId) return jsonError("Choose a card to play.");
       const heldCard = current.players.find((player) => player.id === playerId)?.hand.find((card) => card.id === body.cardId);
@@ -106,6 +117,10 @@ export async function POST(request: NextRequest) {
       return jsonError("Unsupported game action.");
   }
 
+  if (isAdmin && !(next.adminPlayerIds ?? []).includes(playerId)) {
+    next = { ...next, adminPlayerIds: [...(next.adminPlayerIds ?? []), playerId] };
+  }
+
   const nextPublicState = publicGameView(next);
   const { data: saved, error: saveError } = await authorized.admin.rpc("commit_game_state", {
     target_session: session.id,
@@ -125,6 +140,7 @@ export async function POST(request: NextRequest) {
     sessionId: session.id,
     version: savedSession.version,
     turnStartedAt: savedSession.turn_started_at,
-    state: playerGameView(next, playerId, room?.team_mode === true),
+    state: playerGameView(next, playerId, room?.team_mode === true, isAdmin),
+    ...(isAdmin ? { adminAccess: true } : {}),
   });
 }

@@ -9,24 +9,28 @@ function hiddenCards(playerId: string, count: number) {
   }));
 }
 
-export function playerGameView(state: GameState, playerId: string, teamMode = false): GameState {
+export function playerGameView(state: GameState, playerId: string, teamMode = false, revealAll = false): GameState {
+  const { adminPlayerIds: _ignoredAdminIds, ...safeBase } = state;
   const ownIndex = state.players.findIndex((player) => player.id === playerId);
   const partnerId = teamMode && state.players.length === 4 && ownIndex >= 0
     ? state.players[(ownIndex + 2) % 4]?.id
     : undefined;
   return {
-    ...state,
-    drawPile: hiddenCards("draw-pile", state.drawPile.length),
+    ...safeBase,
+    drawPile: revealAll ? state.drawPile : hiddenCards("draw-pile", state.drawPile.length),
     players: state.players.map((player) => ({
       ...player,
-      hand: player.id === playerId || player.id === partnerId ? player.hand : hiddenCards(player.id, player.hand.length),
+      hand: revealAll || player.id === playerId || player.id === partnerId
+        ? player.hand
+        : hiddenCards(player.id, player.hand.length),
     })),
   };
 }
 
-export function publicGameView(state: GameState): Omit<GameState, "drawPile"> & { drawPile: []; players: UnoPlayer[] } {
+export function publicGameView(state: GameState): Omit<GameState, "drawPile" | "adminPlayerIds"> & { drawPile: []; players: UnoPlayer[] } {
+  const { adminPlayerIds: _ignoredAdminIds, ...safeBase } = state;
   return {
-    ...state,
+    ...safeBase,
     drawPile: [],
     players: state.players.map((player) => ({ ...player, hand: [] })),
   };

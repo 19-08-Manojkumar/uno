@@ -2,15 +2,15 @@
 
 import { type CSSProperties, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "framer-motion";
-import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Flame, Gamepad2, Link2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
-import { activePlayer, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, HouseRules, MERCY_HAND_LIMIT, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
+import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, HouseRules, MERCY_HAND_LIMIT, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
 import { supabase } from "../lib/supabase";
 
 type View = "home" | "create" | "join" | "lobby" | "game";
 type Profile = { id: string; name: string; avatar: string };
 type RoomPlayer = Profile & { ready: boolean; host?: boolean; connected?: boolean };
 type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number };
-type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState };
+type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState; adminAccess?: boolean };
 
 async function ensureOnlineProfile(profile: Profile): Promise<Profile> {
   if (!supabase) throw new Error("Add your Supabase project URL and publishable key to .env.local, then restart the app.");
@@ -38,12 +38,38 @@ async function onlineRequest<T>(path: string, body?: unknown): Promise<T> {
   if (error || !session) throw new Error("Your guest session expired. Reload the page and try again.");
   const response = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
+    credentials: "same-origin",
     headers: { Authorization: "Bearer " + session.access_token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "The online game request failed.");
   return result as T;
+}
+
+type DisplayNameResult = {
+  mode: "unlocked" | "profile";
+  adminAccess?: boolean;
+  updatedName?: string;
+  sessionId?: string;
+  version?: number;
+  turnStartedAt?: string;
+  state?: GameState;
+};
+
+async function submitDisplayNameInput(input: string, sessionId: string | null): Promise<DisplayNameResult> {
+  if (supabase && sessionId) {
+    return onlineRequest<DisplayNameResult>("/api/game/display-name", { sessionId, input });
+  }
+  const response = await fetch("/api/game/display-name", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ input }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Could not update display name.");
+  return result as DisplayNameResult;
 }
 
 async function fetchRoomPlayers(roomId: string, hostId: string): Promise<RoomPlayer[]> {
@@ -505,19 +531,31 @@ function CardView({ card, playable, onClick, small = false }: { card: Card; play
   const wild = card.color === "wild";
   const drawCard = ["draw2", "draw4", "wild4", "draw6", "draw10"].includes(card.kind);
   const wildDrawCard = wild && drawCard;
-  return (
-    <motion.button
-      whileHover={onClick ? { y: -16, scale: 1.04 } : undefined}
-      whileTap={onClick ? { scale: 0.96 } : undefined}
-      onClick={onClick}
-      tabIndex={onClick ? 0 : -1}
-      aria-hidden={!onClick}
-      className={`uno-card ${card.color} kind-${card.kind} ${wildDrawCard ? "draw-card wild-draw-card" : drawCard ? "colored-draw-card" : ""} ${playable ? "playable" : ""} ${small ? "small" : ""}`}
-      aria-label={`${displayCard(card)} ${card.color} card${playable ? ", playable now" : ""}`}
-    >
+  const className = `uno-card ${card.color} kind-${card.kind} ${wildDrawCard ? "draw-card wild-draw-card" : drawCard ? "colored-draw-card" : ""} ${playable ? "playable" : ""} ${small ? "small" : ""}`;
+  const content = (
+    <>
       <CardCornerBadge card={card} />
       <CardCenterArt card={card} />
       <CardCornerBadge card={card} bottom />
+    </>
+  );
+  if (!onClick) {
+    return (
+      <motion.div className={className} aria-hidden="true">
+        {content}
+      </motion.div>
+    );
+  }
+  return (
+    <motion.button
+      type="button"
+      whileHover={{ y: -16, scale: 1.04 }}
+      whileTap={{ scale: 0.96 }}
+      onClick={onClick}
+      className={className}
+      aria-label={`${displayCard(card)} ${card.color} card${playable ? ", playable now" : ""}`}
+    >
+      {content}
     </motion.button>
   );
 }
@@ -869,6 +907,7 @@ export default function Home() {
   const [dealPhase, setDealPhase] = useState(false);
   const [notice, setNotice] = useState("");
   const [muted, setMuted] = useState(false);
+  const [adminAccess, setAdminAccess] = useState(false);
 
   const commitGame = (next: GameState) => {
     gameRef.current = next;
@@ -1036,6 +1075,7 @@ export default function Home() {
           const result = await onlineRequest<OnlineSnapshot>("/api/game/start", { roomId });
           sessionVersionRef.current = result.version;
           setSessionId(result.sessionId);
+          setAdminAccess(Boolean(result.adminAccess));
           gameRef.current = result.state;
           setGame(result.state);
           setSelectedCard(null);
@@ -1220,7 +1260,7 @@ export default function Home() {
   };
 
   const submitOnlineAction = async (
-    action: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout",
+    action: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout" | "admin_pick",
     extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
     playedCard?: Card,
   ) => {
@@ -1235,6 +1275,7 @@ export default function Home() {
       });
       sessionVersionRef.current = result.version;
       setSessionId(result.sessionId);
+      setAdminAccess(Boolean(result.adminAccess));
       if (playedCard) animateCard(playedCard, result.state.status === "won" ? "win" : "play", profile.id);
       animateAddedCards(before, result.state, playedCard ? 180 : 0);
       gameRef.current = result.state;
@@ -1259,6 +1300,7 @@ export default function Home() {
       if (snapshot.version < sessionVersionRef.current) return;
       sessionVersionRef.current = snapshot.version;
       setSessionId(snapshot.sessionId);
+      setAdminAccess(Boolean(snapshot.adminAccess));
       gameRef.current = snapshot.state;
       setGame(snapshot.state);
       if (isNewSession) setRoundStartedAt(Date.now());
@@ -1276,7 +1318,57 @@ export default function Home() {
     if (current) commitGame(declareUno(current, profile.id));
   };
 
-  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={() => setView("home")} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} />;
+  const handleAdminPick = (card: Card) => {
+    const current = gameRef.current;
+    if (!current || !adminAccess || activePlayer(current).id !== profile.id) return;
+    if (roomId && sessionId) {
+      void submitOnlineAction("admin_pick", { cardId: card.id });
+      return;
+    }
+    const result = adminPickCard(current, profile.id, card.id);
+    if (result.state) {
+      animateAddedCards(current, result.state);
+      commitGame(result.state);
+    } else {
+      setNotice(result.error || "That card is not available in the deck.");
+    }
+  };
+
+  const handleQuickRename = async (rawInput: string): Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }> => {
+    try {
+      const res = await submitDisplayNameInput(rawInput, roomId && sessionId ? sessionId : null);
+      if (res.mode === "unlocked") {
+        setAdminAccess(true);
+        if (res.state) {
+          if (typeof res.version === "number") sessionVersionRef.current = res.version;
+          gameRef.current = res.state;
+          setGame(res.state);
+        }
+        return { ok: true, mode: "unlocked" };
+      }
+      if (res.updatedName) {
+        setProfile((prev) => ({ ...prev, name: res.updatedName! }));
+        setDraftName(res.updatedName);
+        if (res.state) {
+          if (typeof res.version === "number") sessionVersionRef.current = res.version;
+          gameRef.current = res.state;
+          setGame(res.state);
+        } else if (gameRef.current) {
+          const updatedLocal: GameState = {
+            ...gameRef.current,
+            players: gameRef.current.players.map((p) => (p.id === profile.id ? { ...p, name: res.updatedName! } : p)),
+          };
+          commitGame(updatedLocal);
+        }
+        setNotice(`Display name updated to ${res.updatedName}.`);
+      }
+      return { ok: true, mode: "profile" };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "Could not update display name." };
+    }
+  };
+
+  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={() => setView("home")} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} />;
 
   return <main className={`shell ${view}-view`}>
     <div className="noise" />
@@ -2178,7 +2270,166 @@ function Lobby({
 
 function formatTime(totalSeconds: number): string { const minutes = Math.floor(totalSeconds / 60).toString().padStart(2, "0"); const seconds = (totalSeconds % 60).toString().padStart(2, "0"); return `${minutes}:${seconds}`; }
 
-type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null };
+type DeckCategoryFilter = "all" | "plus" | "wilds" | "actions" | "numbers";
+
+function cardDeckCategory(card: Card): DeckCategoryFilter {
+  if (card.kind === "draw2" || card.kind === "draw4" || card.kind === "wild4" || card.kind === "draw6" || card.kind === "draw10") {
+    return "plus";
+  }
+  if (card.color === "wild") return "wilds";
+  if (card.kind === "number") return "numbers";
+  return "actions";
+}
+
+function deckSortWeight(card: Card): number {
+  const colorOrder: Record<Color, number> = { red: 0, blue: 1, green: 2, yellow: 3, wild: 4 };
+  const kindOrder: Record<Card["kind"], number> = {
+    draw10: 0,
+    draw6: 1,
+    wild4: 2,
+    drawPile: 3,
+    wild: 4,
+    draw4: 5,
+    draw2: 6,
+    drawAll: 7,
+    skipAll: 8,
+    skip: 9,
+    reverse: 10,
+    number: 20,
+  };
+  return kindOrder[card.kind] * 100 + colorOrder[card.color] * 12 + (card.value ?? 0);
+}
+
+function formatDeckCardTitle(card: Card): string {
+  const colorLabel = card.color === "wild" ? "" : card.color[0].toUpperCase() + card.color.slice(1) + " ";
+  return `${colorLabel}${displayCard(card)}`.trim();
+}
+
+function AdminDeckModal({
+  game,
+  canPick,
+  onPick,
+  onClose,
+}: {
+  game: GameState;
+  canPick: boolean;
+  onPick: (card: Card) => void;
+  onClose: () => void;
+}) {
+  const [colorFilter, setColorFilter] = useState<"all" | Color>("all");
+  const [categoryFilter, setCategoryFilter] = useState<DeckCategoryFilter>("all");
+  const isRecycledFallback = game.drawPile.length === 0 && game.discardPile.length > 1;
+  const sourceCards = isRecycledFallback ? game.discardPile.slice(0, -1) : game.drawPile;
+
+  const colorCounts = useMemo(() => {
+    const counts: Record<"all" | Color, number> = { all: sourceCards.length, red: 0, blue: 0, green: 0, yellow: 0, wild: 0 };
+    for (const item of sourceCards) counts[item.color] += 1;
+    return counts;
+  }, [sourceCards]);
+
+  const groupedCards = useMemo(() => {
+    const filtered = sourceCards.filter((card) => {
+      if (colorFilter !== "all" && card.color !== colorFilter) return false;
+      if (categoryFilter === "all") return true;
+      if (categoryFilter === "wilds") return card.color === "wild";
+      return cardDeckCategory(card) === categoryFilter;
+    });
+    const buckets = new Map<string, { key: string; sample: Card; count: number }>();
+    for (const card of filtered) {
+      const key = `${card.color}:${card.kind}:${card.value ?? ""}`;
+      const existing = buckets.get(key);
+      if (existing) existing.count += 1;
+      else buckets.set(key, { key, sample: card, count: 1 });
+    }
+    return Array.from(buckets.values()).sort((a, b) => deckSortWeight(a.sample) - deckSortWeight(b.sample));
+  }, [sourceCards, colorFilter, categoryFilter]);
+
+  const statusNote = canPick
+    ? "Click any card below to pull it directly into your hand on this turn."
+    : game.pendingColorSelection
+      ? "Choose your Wild color first before taking another card."
+      : "Wait for your turn to pull a card from the deck.";
+
+  return (
+    <div className="uno-modal-backdrop" onClick={onClose}>
+      <section
+        className="uno-admin-deck-modal"
+        aria-label="Choose card from deck"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <button className="modal-close" onClick={onClose} aria-label="Close deck picker">
+          <X size={18} />
+        </button>
+        <div className="admin-deck-header">
+          <div>
+            <span className="section-kicker">LIVE DECK ({sourceCards.length} CARDS)</span>
+            <h2>Pick any card from the deck</h2>
+            <p>{statusNote}</p>
+          </div>
+          {isRecycledFallback && <span className="admin-recycle-tag">Recycled Discard Pool</span>}
+        </div>
+
+        <div className="admin-deck-filters" role="group" aria-label="Filter deck by color">
+          {(["all", "red", "blue", "green", "yellow", "wild"] as const).map((colorKey) => (
+            <button
+              key={colorKey}
+              type="button"
+              className={`deck-filter-chip color-${colorKey} ${colorFilter === colorKey ? "selected" : ""}`}
+              onClick={() => setColorFilter(colorKey)}
+            >
+              {colorKey === "all" ? `All (${colorCounts.all})` : `${colorKey[0].toUpperCase() + colorKey.slice(1)} (${colorCounts[colorKey]})`}
+            </button>
+          ))}
+        </div>
+
+        <div className="admin-deck-filters" role="group" aria-label="Filter deck by type">
+          {([
+            ["all", "All cards"],
+            ["plus", "+ Plus cards"],
+            ["wilds", "Wild cards"],
+            ["actions", "Action cards"],
+            ["numbers", "Numbers 0-9"],
+          ] as const).map(([catKey, label]) => (
+            <button
+              key={catKey}
+              type="button"
+              className={`deck-filter-chip ${categoryFilter === catKey ? "selected" : ""}`}
+              onClick={() => setCategoryFilter(catKey)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="admin-deck-grid">
+          {groupedCards.length === 0 ? (
+            <div className="admin-deck-empty">No matching cards remain in this filter.</div>
+          ) : (
+            groupedCards.map(({ key, sample, count }) => (
+              <button
+                key={key}
+                type="button"
+                className={`admin-deck-item ${canPick ? "pickable" : "disabled"}`}
+                disabled={!canPick}
+                onClick={() => {
+                  onPick(sample);
+                  onClose();
+                }}
+                title={canPick ? `Take ${formatDeckCardTitle(sample)} into hand` : "Wait for your turn"}
+              >
+                <span className="admin-deck-count">x{count}</span>
+                <CardView card={sample} small playable={canPick} />
+                <span className="admin-deck-name">{formatDeckCardTitle(sample)}</span>
+              </button>
+            ))
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }> };
 
 
 function StopwatchIcon() {
@@ -2739,10 +2990,52 @@ function GameBoard(props: GameBoardProps) {
   const [winStage, setWinStage] = useState<"idle" | "flight" | "impact" | "modal">("idle");
   const [tableSlamShake, setTableSlamShake] = useState(false);
   const [landRipple, setLandRipple] = useState<{ id: number; color: Color; isWin: boolean } | null>(null);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameInput, setRenameInput] = useState(profile.name);
+  const [renameError, setRenameError] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [adminVision, setAdminVision] = useState(true);
+  const [deckPickerOpen, setDeckPickerOpen] = useState(false);
+  const clockTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+  const prevAdminAccessRef = useRef(props.adminAccess);
   const prevHistoryLenRef = useRef(game.playedHistory.length);
   const rippleIdRef = useRef(0);
   const onTimeoutRef = useRef(props.onTimeout);
   onTimeoutRef.current = props.onTimeout;
+
+  useEffect(() => {
+    if (!prevAdminAccessRef.current && props.adminAccess) {
+      setAdminVision(true);
+    }
+    prevAdminAccessRef.current = props.adminAccess;
+  }, [props.adminAccess]);
+
+  const handleClockClick = () => {
+    const now = Date.now();
+    const withinWindow = now - clockTapRef.current.lastAt <= 2500;
+    const nextCount = withinWindow ? clockTapRef.current.count + 1 : 1;
+    clockTapRef.current = { count: nextCount, lastAt: now };
+    if (nextCount >= 5) {
+      clockTapRef.current = { count: 0, lastAt: 0 };
+      setRenameInput(profile.name);
+      setRenameError("");
+      setRenameOpen(true);
+    }
+  };
+
+  const handleRenameSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (renameBusy) return;
+    setRenameBusy(true);
+    setRenameError("");
+    const result = await props.onQuickRename(renameInput);
+    setRenameBusy(false);
+    if (!result.ok) {
+      setRenameError(result.error || "Could not update display name.");
+      return;
+    }
+    setRenameOpen(false);
+  };
   const turnKey = `${active.id}-${game.playedHistory.length}-${game.drawnCardId ?? ""}-${game.pendingColorSelection?.cardId ?? ""}-${game.pendingDraw}-${game.lastAction}`;
   const playOrigin = seatOriginCoords(props.cardFlight?.sourceId, game, profile.id);
   const winFlightKeys = useMemo(() => buildCircularWinKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
@@ -2840,9 +3133,33 @@ function GameBoard(props: GameBoardProps) {
       <div className="room-backdrop" aria-hidden="true" />
       <div className="wood-table" aria-hidden="true" />
       <header className="uno-hud">
-        <div className="round-clock" title="Round time">
-          <StopwatchIcon />
-          <strong>{formatTime(roundSeconds)}</strong>
+        <div className="hud-left">
+          <div className="round-clock" onClick={handleClockClick} title="Round time">
+            <StopwatchIcon />
+            <strong>{formatTime(roundSeconds)}</strong>
+          </div>
+          {props.adminAccess && (
+            <div className="admin-hud-tools">
+              <button
+                type="button"
+                className={"admin-tool-chip" + (adminVision ? " active" : "")}
+                onClick={() => setAdminVision((open) => !open)}
+                title={adminVision ? "Hide opponent cards" : "Show all opponent cards"}
+              >
+                {adminVision ? <Eye size={14} /> : <EyeOff size={14} />}
+                <span>{adminVision ? "All Cards On" : "All Cards Off"}</span>
+              </button>
+              <button
+                type="button"
+                className={"admin-tool-chip deck-chip" + (yourTurn && !game.pendingColorSelection ? " turn-ready" : "")}
+                onClick={() => setDeckPickerOpen(true)}
+                title="Choose any card from the live deck"
+              >
+                <Layers size={14} />
+                <span>Deck ({game.drawPile.length})</span>
+              </button>
+            </div>
+          )}
         </div>
         <div className="hud-actions">
           <button className="hud-icon" onClick={() => setSettingsOpen((open) => !open)} aria-label="Game settings" aria-expanded={settingsOpen}>
@@ -2862,11 +3179,12 @@ function GameBoard(props: GameBoardProps) {
             const isSeatOut = !!player.eliminated;
             const isSeatActive = !isSeatOut && active.id === player.id && game.status === "playing";
             const isSeatWinner = game.status === "won" && game.winnerId === player.id && winStage !== "idle";
-            const showVisibleHand = !isSeatOut && partner?.id === player.id;
+            const isAdminRevealed = !isSeatOut && props.adminAccess && adminVision;
+            const showVisibleHand = (!isSeatOut && partner?.id === player.id) || isAdminRevealed;
             return (
               <div className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""}`} key={player.id}>
                 <div
-                  className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""}`}
+                  className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""} ${isAdminRevealed ? "admin-visible-hand" : ""}`}
                   aria-hidden={!showVisibleHand}
                   aria-label={showVisibleHand ? `${player.name}'s visible hand` : undefined}
                 >
@@ -3070,6 +3388,45 @@ function GameBoard(props: GameBoardProps) {
           </motion.div>
         )}
         {helpOpen && <div className="uno-modal-backdrop" onClick={() => setHelpOpen(false)}><section className="uno-help-card" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setHelpOpen(false)} aria-label="Close help"><X size={18} /></button><span className="section-kicker">QUICK RULES</span><h2>Match the card.</h2><p>Play a card that matches the color, number, or symbol on the pile. Wild PICK lets you choose a color so the next player draws until they get that color. Holding more than {MERCY_HAND_LIMIT} cards knocks you out in last place.</p><button className="help-ok" onClick={() => setHelpOpen(false)}>Got it</button></section></div>}
+        {renameOpen && (
+          <div className="uno-modal-backdrop" onClick={() => !renameBusy && setRenameOpen(false)}>
+            <section className="uno-help-card uno-rename-modal" onClick={(event) => event.stopPropagation()}>
+              <button className="modal-close" onClick={() => !renameBusy && setRenameOpen(false)} aria-label="Close display name popup">
+                <X size={18} />
+              </button>
+              <span className="section-kicker">PLAYER PROFILE</span>
+              <h2>Update display name</h2>
+              <p>Enter the player name shown to everyone at this table.</p>
+              <form className="uno-rename-form" onSubmit={handleRenameSubmit}>
+                <input
+                  type="text"
+                  value={renameInput}
+                  onChange={(event) => setRenameInput(event.target.value)}
+                  placeholder="Enter display name"
+                  maxLength={40}
+                  autoFocus
+                />
+                {renameError && <div className="uno-rename-error">{renameError}</div>}
+                <div className="win-actions">
+                  <button type="submit" className="help-ok" disabled={renameBusy}>
+                    {renameBusy ? "Saving..." : "Save name"}
+                  </button>
+                  <button type="button" className="help-secondary" onClick={() => setRenameOpen(false)} disabled={renameBusy}>
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )}
+        {props.adminAccess && deckPickerOpen && (
+          <AdminDeckModal
+            game={game}
+            canPick={yourTurn && !game.pendingColorSelection}
+            onPick={props.onAdminPick}
+            onClose={() => setDeckPickerOpen(false)}
+          />
+        )}
         {game.status === "won" && winStage === "modal" && (
           <VictoryModal
             winner={winner}

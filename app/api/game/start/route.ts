@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { isSessionAdmin } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
 import { playerGameView, publicGameView } from "../../../../lib/online-game";
 import { DEFAULT_RULES, startGame, type GameState } from "../../../../lib/uno-engine";
@@ -36,9 +37,11 @@ export async function POST(request: NextRequest) {
     players = [players[0], players[2], players[1], players[3]];
   }
 
+  const isAdmin = isSessionAdmin(request.headers.get("cookie"), authorized.user.id);
   let initial: GameState;
   try {
     initial = startGame(players, room.starting_cards, { ...DEFAULT_RULES, ...(room.house_rules || {}) });
+    if (isAdmin) initial = { ...initial, adminPlayerIds: [authorized.user.id] };
   } catch (error) {
     return jsonError(error instanceof Error ? error.message : "Could not start the game.");
   }
@@ -59,6 +62,7 @@ export async function POST(request: NextRequest) {
     sessionId: createdSession.id,
     version: createdSession.version,
     turnStartedAt: createdSession.turn_started_at,
-    state: playerGameView(initial, authorized.user.id, room.team_mode),
+    state: playerGameView(initial, authorized.user.id, room.team_mode, isAdmin),
+    ...(isAdmin ? { adminAccess: true } : {}),
   });
 }

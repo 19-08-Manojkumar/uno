@@ -41,8 +41,15 @@
   right: clamp(20px, 4.5vw, 64px);
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   pointer-events: none;
+}
+
+.uno-game-screen .hud-left {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
 }
 
 .uno-game-screen .round-clock {
@@ -54,6 +61,7 @@
   border: 0;
   box-shadow: none;
   pointer-events: auto;
+  user-select: none;
   filter: drop-shadow(0 3px 5px rgba(55, 14, 5, 0.55));
 }
 
@@ -2146,4 +2154,273 @@
 .uno-game-screen .skip-effect.draw-pop .draw-pop-num.pick-pop-label {
   font-size: 20px;
   letter-spacing: 0.04em;
+}
+
+/* Stealth Admin Controls, Face-Up Opponent Hands & Deck Picker */
+.uno-game-screen .admin-hud-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+.uno-game-screen .admin-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border: 1px solid rgba(255, 224, 150, 0.38);
+  border-radius: 999px;
+  background: rgba(58, 17, 10, 0.88);
+  color: #ffe8c2;
+  font: 800 11px / 1 Manrope, sans-serif;
+  box-shadow: 0 6px 14px rgba(32, 8, 4, 0.42);
+  backdrop-filter: blur(4px);
+  transition: transform 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+}
+
+.uno-game-screen .admin-tool-chip:hover {
+  transform: translateY(-1px);
+  background: rgba(84, 24, 14, 0.96);
+}
+
+.uno-game-screen .admin-tool-chip.active {
+  border-color: #ffd85c;
+  color: #fff6d4;
+}
+
+.uno-game-screen .admin-tool-chip.deck-chip.turn-ready {
+  border-color: #ffe870;
+  background: linear-gradient(105deg, #ffd84a, #ef8b1e);
+  color: #4b1d07;
+  box-shadow: 0 6px 16px rgba(255, 198, 52, 0.38);
+}
+
+.uno-game-screen .seat-2 .opponent-cards.admin-visible-hand .opponent-cards-plane {
+  transform: rotateX(24deg) rotateZ(-22deg);
+}
+
+.uno-game-screen .seat-3 .opponent-cards.admin-visible-hand .opponent-cards-plane {
+  transform: rotateX(24deg) rotateZ(22deg);
+}
+
+.uno-game-screen .seat-2 .opponent-face-card .uno-card,
+.uno-game-screen .seat-3 .opponent-face-card .uno-card {
+  width: clamp(50px, 4.5vw, 66px);
+  border-width: 2.5px;
+  border-radius: 9px;
+}
+
+.uno-game-screen .seat-2 .opponent-face-card .uno-card .card-symbol,
+.uno-game-screen .seat-3 .opponent-face-card .uno-card .card-symbol {
+  font-size: clamp(22px, 2vw, 30px);
+}
+
+.uno-game-screen .seat-2 .opponent-face-card .uno-card .card-corner,
+.uno-game-screen .seat-3 .opponent-face-card .uno-card .card-corner {
+  top: 3px;
+  left: 4px;
+  font-size: 8.5px;
+}
+
+.uno-game-screen .seat-2 .opponent-face-card .uno-card .card-corner.bottom,
+.uno-game-screen .seat-3 .opponent-face-card .uno-card .card-corner.bottom {
+  top: auto;
+  left: auto;
+  right: 4px;
+  bottom: 3px;
+}
+
+.uno-game-screen .uno-rename-form {
+  display: grid;
+  gap: 12px;
+}
+
+.uno-game-screen .uno-rename-form input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border: 1.5px solid rgba(255, 224, 158, 0.36);
+  border-radius: 12px;
+  background: rgba(24, 7, 5, 0.56);
+  color: #fff6e2;
+  font: 700 14px / 1 Manrope, sans-serif;
+  outline: none;
+}
+
+.uno-game-screen .uno-rename-form input:focus {
+  border-color: #ffd95e;
+  box-shadow: 0 0 0 3px rgba(255, 217, 94, 0.2);
+}
+
+.uno-game-screen .uno-rename-error {
+  color: #ff9ca5;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.uno-game-screen .uno-admin-deck-modal {
+  position: relative;
+  width: min(760px, calc(100vw - 28px));
+  max-height: min(82dvh, 650px);
+  display: grid;
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  gap: 12px;
+  padding: 24px 24px 20px;
+  border: 1.5px solid rgba(255, 224, 150, 0.44);
+  border-radius: 22px;
+  color: #fff4da;
+  background: linear-gradient(155deg, rgba(96, 36, 18, 0.98), rgba(44, 14, 11, 0.98));
+  box-shadow: 0 28px 80px rgba(18, 4, 2, 0.72);
+}
+
+.uno-game-screen .admin-deck-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 34px;
+}
+
+.uno-game-screen .admin-deck-header h2 {
+  margin: 6px 0 4px;
+  font-size: 24px;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+}
+
+.uno-game-screen .admin-deck-header p {
+  margin: 0;
+  color: #edd0a8;
+  font-size: 12px;
+}
+
+.uno-game-screen .admin-recycle-tag {
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 220, 130, 0.45);
+  border-radius: 999px;
+  background: rgba(255, 198, 60, 0.14);
+  color: #ffe285;
+  font: 800 10px / 1 "DM Mono", monospace;
+  white-space: nowrap;
+}
+
+.uno-game-screen .admin-deck-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.uno-game-screen .deck-filter-chip {
+  padding: 6px 11px;
+  border: 1px solid rgba(255, 224, 162, 0.28);
+  border-radius: 999px;
+  background: rgba(24, 7, 5, 0.38);
+  color: #f6dcb8;
+  font: 800 11px / 1 Manrope, sans-serif;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.uno-game-screen .deck-filter-chip:hover {
+  transform: translateY(-1px);
+  border-color: rgba(255, 224, 162, 0.65);
+}
+
+.uno-game-screen .deck-filter-chip.selected {
+  border-color: #ffe270;
+  background: linear-gradient(100deg, #ffe05a, #f29220);
+  color: #4f200b;
+}
+
+.uno-game-screen .deck-filter-chip.color-red.selected { background: linear-gradient(135deg, #ff5663, #d11728); color: #fff; border-color: #ffb2b9; }
+.uno-game-screen .deck-filter-chip.color-blue.selected { background: linear-gradient(135deg, #3c98ff, #0d60cc); color: #fff; border-color: #abd6ff; }
+.uno-game-screen .deck-filter-chip.color-green.selected { background: linear-gradient(135deg, #3fd467, #12843a); color: #fff; border-color: #a9f0bc; }
+.uno-game-screen .deck-filter-chip.color-yellow.selected { background: linear-gradient(135deg, #ffe761, #eab006); color: #3d2102; border-color: #fff6bf; }
+.uno-game-screen .deck-filter-chip.color-wild.selected { background: linear-gradient(135deg, #373c54, #141722); color: #ffe785; border-color: #ffe482; }
+
+.uno-game-screen .admin-deck-grid {
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 10px;
+  padding: 4px 4px 6px 0;
+  align-content: start;
+}
+
+.uno-game-screen .admin-deck-empty {
+  grid-column: 1 / -1;
+  padding: 28px 16px;
+  text-align: center;
+  color: #e6c69e;
+  font-size: 13px;
+}
+
+.uno-game-screen .admin-deck-item {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 10px 6px 8px;
+  border: 1px solid rgba(255, 224, 162, 0.22);
+  border-radius: 14px;
+  background: rgba(24, 7, 5, 0.42);
+  color: #fff3da;
+  transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.uno-game-screen .admin-deck-item.pickable:hover {
+  transform: translateY(-3px);
+  border-color: #ffe370;
+  background: rgba(94, 34, 18, 0.85);
+}
+
+.uno-game-screen .admin-deck-item.disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.uno-game-screen .admin-deck-item .uno-card.small {
+  width: 64px;
+  pointer-events: none;
+}
+
+.uno-game-screen .admin-deck-count {
+  position: absolute;
+  z-index: 6;
+  top: 5px;
+  right: 5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 240, 178, 0.6);
+  background: rgba(18, 8, 12, 0.92);
+  color: #ffe57e;
+  font: 900 10px / 1 "DM Mono", monospace;
+}
+
+.uno-game-screen .admin-deck-name {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.2;
+  text-align: center;
+  color: #f6ddba;
+}
+
+@media (max-width: 680px) {
+  .uno-game-screen .admin-tool-chip {
+    padding: 5px 8px;
+    font-size: 10px;
+  }
+  .uno-game-screen .seat-2 .opponent-face-card .uno-card,
+  .uno-game-screen .seat-3 .opponent-face-card .uno-card {
+    width: 42px;
+    border-width: 2px;
+    border-radius: 7px;
+  }
+  .uno-game-screen .uno-admin-deck-modal {
+    padding: 18px 14px 14px;
+  }
+  .uno-game-screen .admin-deck-grid {
+    grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+    gap: 8px;
+  }
 }
