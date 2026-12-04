@@ -627,11 +627,44 @@ html, body { overflow: hidden; }
 .create-view .team-rule-card.disabled-team {
   opacity: .56;
 }
+.create-card-form,
+.join-form {
+  display: contents;
+}
+.spin-icon {
+  flex-shrink: 0;
+  animation: uno-spin 0.85s linear infinite;
+}
+@keyframes uno-spin {
+  to { transform: rotate(360deg); }
+}
+.primary-button.is-loading:disabled {
+  opacity: .88;
+  cursor: wait;
+  background: var(--lime);
+  color: #111424;
+  box-shadow: 0 8px 28px rgba(215, 247, 106, .18);
+}
 .create-view .create-launch-btn,
 .join-view .join-ready-btn,
 .lobby-view .lobby-start-btn {
   position: relative;
   overflow: hidden;
+}
+.lobby-view .lobby-start-btn:disabled:not(.is-loading):not(.lobby-waiting-btn)::after {
+  display: none;
+}
+.lobby-view .lobby-waiting-btn:disabled {
+  opacity: .94;
+  cursor: progress;
+  color: var(--lime);
+  background: linear-gradient(135deg, rgba(215, 247, 106, .13), rgba(255, 255, 255, .05));
+  border: 1px solid rgba(215, 247, 106, .34);
+  box-shadow: 0 0 24px rgba(215, 247, 106, .08);
+}
+.lobby-view .lobby-waiting-btn::after {
+  background: linear-gradient(105deg, transparent 0%, rgba(215, 247, 106, .22) 50%, transparent 100%);
+  animation-duration: 2.2s;
 }
 .create-view .create-launch-btn::after,
 .join-view .join-ready-btn::after,
@@ -781,6 +814,10 @@ html, body { overflow: hidden; }
 }
 .lobby-view .launch-orb {
   position: relative;
+}
+.lobby-view .launch-orb.waiting-active::after {
+  border-color: rgba(215, 247, 106, .62);
+  animation-duration: 6s;
 }
 .lobby-view .launch-orb::after {
   content: "";

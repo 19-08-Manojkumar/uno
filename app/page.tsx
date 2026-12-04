@@ -2,7 +2,7 @@
 
 import { type CSSProperties, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "framer-motion";
-import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, Loader2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
 import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, HouseRules, MERCY_HAND_LIMIT, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
 import { applyRoomBroadcastToState, predictOptimisticAction, shouldApplySyncSnapshot, type ClientGameAction } from "../lib/optimistic-uno";
 import { roomChannelName, type RoomActionBroadcast } from "../lib/realtime-broadcast";
@@ -963,12 +963,16 @@ export default function Home() {
   const [profileReady, setProfileReady] = useState(false);
   const [draftName, setDraftName] = useState(profile.name);
   const [selectedAvatar, setSelectedAvatar] = useState(profile.avatar);
-  const [room, setRoom] = useState(roomCode);
+  const [room, setRoom] = useState("");
   const [roomId, setRoomId] = useState<string | null>(null);
   const [roomHostId, setRoomHostId] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const sessionVersionRef = useRef(0);
   const [joinCode, setJoinCode] = useState("");
+  const [createPending, setCreatePending] = useState(false);
+  const [joinPending, setJoinPending] = useState(false);
+  const [startPending, setStartPending] = useState(false);
+  const [lobbyStarting, setLobbyStarting] = useState(false);
   const [maxPlayers, setMaxPlayers] = useState(4);
   const [startingCards, setStartingCards] = useState(7);
   const [roomRules, setRoomRules] = useState<HouseRules>({ ...DEFAULT_RULES });
@@ -1036,8 +1040,13 @@ export default function Home() {
     setPendingActionCount(0);
     setDrawPending(false);
     setSessionId(null);
+    setRoom("");
     setRoomId(null);
     setRoomHostId(null);
+    setCreatePending(false);
+    setJoinPending(false);
+    setStartPending(false);
+    setLobbyStarting(false);
     setServerTurnStartedAt(null);
     setGame(null);
     gameRef.current = null;
@@ -1143,7 +1152,10 @@ export default function Home() {
         if (active) void refreshPlayers();
       })
       .on("broadcast", { event: "game_started" }, () => {
-        if (active) void syncOnlineGame();
+        if (active) {
+          if (viewRef.current === "lobby") setLobbyStarting(true);
+          void syncOnlineGame();
+        }
       })
       .on("broadcast", { event: "game_action" }, ({ payload }) => {
         if (active && payload) handleBroadcastAction(payload as RoomActionBroadcast);
@@ -1152,7 +1164,10 @@ export default function Home() {
         if (active) void refreshPlayers();
       })
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, () => {
-        if (active) void syncOnlineGame();
+        if (active) {
+          if (viewRef.current === "lobby") setLobbyStarting(true);
+          void syncOnlineGame();
+        }
       })
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, (payload) => {
         const changed = payload.new as { id?: string; version?: number };
@@ -1219,6 +1234,7 @@ export default function Home() {
   };
 
   const createRoom = () => {
+    if (createPending) return;
     if (!supabase) {
       setRoomId(null);
       setRoomHostId(profile.id);
@@ -1235,9 +1251,11 @@ export default function Home() {
       setView("lobby");
       return;
     }
+    setCreatePending(true);
     void (async () => {
       try {
         const identity = await ensureOnlineProfile(profile);
+        if (viewRef.current !== "create") return;
         const { data, error } = await supabase!.rpc("create_room", {
           room_max_players: maxPlayers,
           room_starting_cards: startingCards,
@@ -1262,20 +1280,28 @@ export default function Home() {
           roomRules,
           teamMode,
         });
-        setPlayers(await fetchRoomPlayers(created.id, created.host_id));
+        const roomPlayers = await fetchRoomPlayers(created.id, created.host_id);
+        if (viewRef.current !== "create") return;
+        setPlayers(roomPlayers);
         setView("lobby");
       } catch (error) {
         setNotice(error instanceof Error ? error.message : "Could not create the room.");
+      } finally {
+        setCreatePending(false);
       }
     })();
   };
 
   const joinRoom = () => {
+    if (joinPending) return;
     const code = joinCode.trim().toUpperCase();
     if (code.length !== 6) { setNotice("Enter a six-character room code."); return; }
+    if (!supabase) { setNotice("Online room joining requires a live connection."); return; }
+    setJoinPending(true);
     void (async () => {
       try {
         const identity = await ensureOnlineProfile(profile);
+        if (viewRef.current !== "join") return;
         const { data, error } = await supabase!.rpc("join_room", { room_code: code });
         if (error || !data) throw error || new Error("No room was returned.");
         const joined = (Array.isArray(data) ? data[0] : data) as { id: string; code: string; host_id: string; max_players: number; starting_cards: number; house_rules: HouseRules; team_mode: boolean };
@@ -1300,10 +1326,14 @@ export default function Home() {
           roomRules: joinedRules,
           teamMode: joined.team_mode,
         });
-        setPlayers(await fetchRoomPlayers(joined.id, joined.host_id));
+        const roomPlayers = await fetchRoomPlayers(joined.id, joined.host_id);
+        if (viewRef.current !== "join") return;
+        setPlayers(roomPlayers);
         setView("lobby");
       } catch (error) {
         setNotice(error instanceof Error ? error.message : "Could not join that room.");
+      } finally {
+        setJoinPending(false);
       }
     })();
   };
@@ -1343,6 +1373,8 @@ export default function Home() {
 
   const startRound = () => {
     if (roomId) {
+      if (startPending) return;
+      setStartPending(true);
       void (async () => {
         try {
           const result = await onlineRequest<OnlineSnapshot>("/api/game/start", { roomId });
@@ -1365,6 +1397,8 @@ export default function Home() {
           setView("game");
         } catch (error) {
           setNotice(error instanceof Error ? error.message : "Could not start the online game.");
+        } finally {
+          setStartPending(false);
         }
       })();
       return;
@@ -1547,6 +1581,8 @@ export default function Home() {
         setView("game");
       } catch (error) {
         setNotice(error instanceof Error ? error.message : "Could not sync the online game.");
+      } finally {
+        setLobbyStarting(false);
       }
     })();
 
@@ -1931,9 +1967,9 @@ export default function Home() {
     </div>
     <nav className="topbar"><Brand /><div className="nav-links"><button onClick={() => leaveToHome()}>Home</button><button onClick={() => { const el = document.getElementById("rules"); if (el) el.scrollIntoView({ behavior: "smooth" }); else setNotice("Match color, number, or symbol. Play Wilds to call colors, and hit UNO at 1 card!"); }}>How to play</button><button className="icon-button" onClick={() => setMuted(!muted)} aria-label="Toggle sound">{muted ? <Volume2 size={18} /> : <Mic size={18} />}</button><div className="nav-profile"><span>{profile.avatar}</span><strong>{profile.name}</strong></div></div><button className="menu-button"><Menu size={22} /></button></nav>
     {view === "home" && <HomeView profile={profile} setView={setView} setDraftName={setDraftName} draftName={draftName} selectedAvatar={selectedAvatar} setSelectedAvatar={setSelectedAvatar} saveProfile={saveProfile} />}
-    {view === "create" && <CreateRoomView room={room} copiedRoom={copied === "room"} onCopyRoom={() => copy(room, "room")} onRefreshRoom={() => setRoom(roomCode())} maxPlayers={maxPlayers} setMaxPlayers={setMaxPlayers} startingCards={startingCards} setStartingCards={setStartingCards} roomRules={roomRules} setRoomRules={setRoomRules} teamMode={teamMode} setTeamMode={setTeamMode} onBack={leaveToHome} onCreate={createRoom} />}
-    {view === "join" && <JoinView code={joinCode} setCode={setJoinCode} onBack={leaveToHome} onJoin={joinRoom} onPasteError={() => setNotice("Clipboard unavailable \u2014 type the 6-character code directly.")} />}
-    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={leaveToHome} onStart={startRound} />}
+    {view === "create" && <CreateRoomView maxPlayers={maxPlayers} setMaxPlayers={setMaxPlayers} startingCards={startingCards} setStartingCards={setStartingCards} roomRules={roomRules} setRoomRules={setRoomRules} teamMode={teamMode} setTeamMode={setTeamMode} loading={createPending} onBack={leaveToHome} onCreate={createRoom} />}
+    {view === "join" && <JoinView code={joinCode} setCode={setJoinCode} loading={joinPending} onBack={leaveToHome} onJoin={joinRoom} onPasteError={() => setNotice("Clipboard unavailable \u2014 type the 6-character code directly.")} />}
+    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} startPending={startPending || lobbyStarting} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={leaveToHome} onStart={startRound} />}
     <AnimatePresence>{notice && <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }} className="toast">{notice}</motion.div>}</AnimatePresence>
   </main>;
 }
@@ -2334,10 +2370,6 @@ function rulesMatch(a: HouseRules, b: HouseRules): boolean {
 }
 
 function CreateRoomView({
-  room,
-  copiedRoom,
-  onCopyRoom,
-  onRefreshRoom,
   maxPlayers,
   setMaxPlayers,
   startingCards,
@@ -2346,13 +2378,10 @@ function CreateRoomView({
   setRoomRules,
   teamMode,
   setTeamMode,
+  loading,
   onBack,
   onCreate,
 }: {
-  room: string;
-  copiedRoom: boolean;
-  onCopyRoom: () => void;
-  onRefreshRoom: () => void;
   maxPlayers: number;
   setMaxPlayers: (v: number) => void;
   startingCards: number;
@@ -2361,9 +2390,28 @@ function CreateRoomView({
   setRoomRules: (v: HouseRules) => void;
   teamMode: boolean;
   setTeamMode: (v: boolean) => void;
+  loading: boolean;
   onBack: () => void;
   onCreate: () => void;
 }) {
+  const onCreateRef = useRef(onCreate);
+  onCreateRef.current = onCreate;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" || event.repeat || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (loadingRef.current) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".back-button, .topbar")) return;
+      event.preventDefault();
+      onCreateRef.current();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
   const updateRule = (key: keyof HouseRules) => {
     const next = { ...roomRules, [key]: !roomRules[key] };
     if (key === "stackWild4" && !roomRules.stacking) next.stacking = true;
@@ -2396,7 +2444,7 @@ function CreateRoomView({
 
   return (
     <section className="flow-page create-page">
-      <button className="back-button" onClick={onBack}>
+      <button type="button" className="back-button" onClick={onBack}>
         <ArrowLeft size={17} /> Back to home
       </button>
       <motion.div
@@ -2414,21 +2462,6 @@ function CreateRoomView({
           </h1>
           <p>Choose the pace, then make the chaos yours. Everyone in the room plays by the same rules.</p>
         </div>
-        <div className="code-preview">
-          <div className="code-preview-top">
-            <span>ROOM CODE</span>
-            <div className="code-preview-actions">
-              <button type="button" onClick={onCopyRoom} aria-label="Copy room code" title="Copy code">
-                {copiedRoom ? <Check size={13} /> : <Copy size={13} />}
-              </button>
-              <button type="button" onClick={onRefreshRoom} aria-label="New room code" title="New code">
-                <RotateCcw size={13} />
-              </button>
-            </div>
-          </div>
-          <strong>{room}</strong>
-          <small>{copiedRoom ? "Copied to clipboard" : "Carried directly into lobby"}</small>
-        </div>
       </motion.div>
 
       <motion.div
@@ -2437,6 +2470,13 @@ function CreateRoomView({
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.42, delay: 0.06, ease: [0.22, 1, 0.36, 1] }}
       >
+        <form
+          className="create-card-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!loading) onCreate();
+          }}
+        >
         <div className="create-basics">
           <div className="card-heading">
             <div>
@@ -2502,13 +2542,15 @@ function CreateRoomView({
             </div>
           </div>
           <motion.button
-            type="button"
-            whileHover={{ y: -2, scale: 1.015 }}
-            whileTap={{ scale: 0.97 }}
-            className="primary-button full create-launch-btn"
-            onClick={onCreate}
+            type="submit"
+            whileHover={loading ? undefined : { y: -2, scale: 1.015 }}
+            whileTap={loading ? undefined : { scale: 0.97 }}
+            className={`primary-button full create-launch-btn ${loading ? "is-loading" : ""}`}
+            disabled={loading}
+            aria-busy={loading}
           >
-            <Gamepad2 size={18} /> Create private room
+            {loading ? <Loader2 size={18} className="spin-icon" /> : <Gamepad2 size={18} />}
+            {loading ? "Creating room..." : "Create private room"}
           </motion.button>
         </div>
 
@@ -2540,6 +2582,7 @@ function CreateRoomView({
           <div className="rule-grid">{ruleCards("special")}</div>
           <p className="rules-footnote">Every rule is shown to players before the round starts. Turn stacking off to force the next player to draw the full penalty.</p>
         </div>
+        </form>
       </motion.div>
     </section>
   );
@@ -2548,17 +2591,36 @@ function CreateRoomView({
 function JoinView({
   code,
   setCode,
+  loading,
   onBack,
   onJoin,
   onPasteError,
 }: {
   code: string;
   setCode: (v: string) => void;
+  loading: boolean;
   onBack: () => void;
   onJoin: () => void;
   onPasteError: () => void;
 }) {
   const ready = code.length === 6;
+  const onJoinRef = useRef(onJoin);
+  onJoinRef.current = onJoin;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" || event.repeat || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (loadingRef.current) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".back-button, .topbar, .join-tool-buttons")) return;
+      event.preventDefault();
+      onJoinRef.current();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const handlePaste = async () => {
     try {
@@ -2577,7 +2639,7 @@ function JoinView({
 
   return (
     <section className="flow-page join-page">
-      <button className="back-button" onClick={onBack}>
+      <button type="button" className="back-button" onClick={onBack}>
         <ArrowLeft size={17} /> Back to home
       </button>
       <motion.div
@@ -2586,6 +2648,13 @@ function JoinView({
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
       >
+        <form
+          className="join-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!loading) onJoin();
+          }}
+        >
         <div className="join-icon-wrap">
           <span className="join-icon-ring" aria-hidden="true" />
           <div className="join-icon">
@@ -2606,12 +2675,10 @@ function JoinView({
             className="code-input"
             value={code}
             onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6))}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && ready) onJoin();
-            }}
             placeholder="A7K9QX"
             maxLength={6}
             aria-label="Room code"
+            disabled={loading}
             autoFocus
           />
           <div className="join-slot-meter" aria-hidden="true">
@@ -2621,15 +2688,15 @@ function JoinView({
           </div>
           <div className="join-input-tools">
             <span className={`join-char-status ${ready ? "is-code-ready" : ""}`}>
-              {ready ? "Code ready \u2014 join now" : `${code.length}/6 characters`}
+              {loading ? "Connecting to table..." : ready ? "Code ready \u2014 join now" : `${code.length}/6 characters`}
             </span>
             <div className="join-tool-buttons">
               {code.length > 0 && (
-                <button type="button" onClick={() => setCode("")}>
+                <button type="button" onClick={() => setCode("")} disabled={loading}>
                   Clear
                 </button>
               )}
-              <button type="button" onClick={handlePaste}>
+              <button type="button" onClick={handlePaste} disabled={loading}>
                 Paste
               </button>
             </div>
@@ -2637,18 +2704,27 @@ function JoinView({
         </div>
 
         <motion.button
-          type="button"
-          whileHover={ready ? { y: -2, scale: 1.02 } : undefined}
-          whileTap={ready ? { scale: 0.97 } : undefined}
-          className={`primary-button full ${ready ? "join-ready-btn" : ""}`}
-          onClick={onJoin}
-          disabled={!ready}
+          type="submit"
+          whileHover={ready && !loading ? { y: -2, scale: 1.02 } : undefined}
+          whileTap={ready && !loading ? { scale: 0.97 } : undefined}
+          className={`primary-button full ${ready && !loading ? "join-ready-btn" : ""} ${loading ? "is-loading" : ""}`}
+          disabled={!ready || loading}
+          aria-busy={loading}
         >
-          Join the room <ChevronRight size={18} />
+          {loading ? (
+            <>
+              <Loader2 size={18} className="spin-icon" /> Joining room...
+            </>
+          ) : (
+            <>
+              Join the room <ChevronRight size={18} />
+            </>
+          )}
         </motion.button>
         <div className="join-note">
           <Shield size={14} /> Only people with the code can enter.
         </div>
+        </form>
       </motion.div>
     </section>
   );
@@ -2662,6 +2738,7 @@ function Lobby({
   roomRules,
   teamMode,
   isHost,
+  startPending,
   copied,
   onCopyRoom,
   onCopyLink,
@@ -2675,6 +2752,7 @@ function Lobby({
   roomRules: HouseRules;
   teamMode: boolean;
   isHost: boolean;
+  startPending: boolean;
   copied: string;
   onCopyRoom: () => void;
   onCopyLink: () => void;
@@ -2684,11 +2762,12 @@ function Lobby({
   const activeRuleLabels = roomRuleOptions
     .filter((rule) => roomRules[rule.key])
     .map((rule) => rule.icon === "!" ? "UNO penalty" : rule.label);
+  const canHostStart = isHost && players.length >= 2 && !startPending;
 
   return (
     <section className="flow-page lobby-page">
       <div className="lobby-top">
-        <button className="back-button" onClick={onBack}>
+        <button type="button" className="back-button" onClick={onBack}>
           <ArrowLeft size={17} /> Leave room
         </button>
         <div className="lobby-room">
@@ -2784,14 +2863,20 @@ function Lobby({
         </div>
 
         <div className="launch-card">
-          <div className="launch-orb">
-            <Sparkles size={27} />
+          <div className={`launch-orb ${!isHost || startPending ? "waiting-active" : ""}`}>
+            {startPending || !isHost ? <Loader2 size={26} className="spin-icon" /> : <Sparkles size={27} />}
           </div>
-          <span className="section-kicker">HOST CONTROLS</span>
+          <span className="section-kicker">{isHost ? "HOST CONTROLS" : "WAITING ROOM"}</span>
           <h2>
-            Ready when<br />you are.
+            {startPending ? <>Starting<br />the table.</> : isHost ? <>Ready when<br />you are.</> : <>Waiting for<br />host to start.</>}
           </h2>
-          <p>{isHost ? "Invite at least one more player, then start the round." : "Waiting for the host to start the live round."} Players join from another browser with this room code.</p>
+          <p>
+            {startPending
+              ? "Dealing cards and locking in the round..."
+              : isHost
+                ? "Invite at least one more player, then start the round."
+                : "Connected live. The game will launch automatically when the host starts."} Players join from another browser with this room code.
+          </p>
           <div className="lobby-rule-pills">
             <span>{maxPlayers} players</span>
             <span>{startingCards} cards</span>
@@ -2803,13 +2888,26 @@ function Lobby({
           </div>
           <motion.button
             type="button"
-            whileHover={{ y: -2, scale: 1.02 }}
-            whileTap={{ scale: 0.97 }}
-            className="primary-button full lobby-start-btn"
+            whileHover={canHostStart ? { y: -2, scale: 1.02 } : undefined}
+            whileTap={canHostStart ? { scale: 0.97 } : undefined}
+            className={`primary-button full lobby-start-btn ${startPending ? "is-loading" : ""} ${!isHost ? "lobby-waiting-btn" : ""}`}
             onClick={onStart}
-            disabled={!isHost || players.length < 2}
+            disabled={!canHostStart}
+            aria-busy={startPending || !isHost}
           >
-            <Play size={17} fill="currentColor" /> {isHost ? "Start the game" : "Waiting for host"}
+            {startPending ? (
+              <>
+                <Loader2 size={17} className="spin-icon" /> Starting game...
+              </>
+            ) : isHost ? (
+              <>
+                <Play size={17} fill="currentColor" /> Start the game
+              </>
+            ) : (
+              <>
+                <Loader2 size={17} className="spin-icon" /> Waiting for host to start...
+              </>
+            )}
           </motion.button>
           <small>
             <Shield size={13} /> Private room {"\u00b7"} {activeRuleLabels.length ? `${activeRuleLabels.length} active rule${activeRuleLabels.length === 1 ? "" : "s"}` : "Classic rules"}
