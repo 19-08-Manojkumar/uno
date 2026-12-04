@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { isSessionAdmin } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
 import { playerGameView, publicGameView } from "../../../../lib/online-game";
+import { buildRoomStartBroadcast, publishRoomBroadcast } from "../../../../lib/realtime-broadcast";
 import { DEFAULT_RULES, startGame, type GameState } from "../../../../lib/uno-engine";
 
 export const runtime = "nodejs";
@@ -57,6 +58,19 @@ export async function POST(request: NextRequest) {
   });
   if (error || !session) return jsonError(error?.message || "Could not create the game session.", 500);
   const createdSession = (Array.isArray(session) ? session[0] : session) as { id: string; version: number; turn_started_at: string };
+
+  await publishRoomBroadcast(
+    authorized.admin,
+    room.id,
+    "game_started",
+    buildRoomStartBroadcast({
+      roomId: room.id,
+      sessionId: createdSession.id,
+      version: createdSession.version,
+      turnStartedAt: createdSession.turn_started_at,
+      actorId: authorized.user.id,
+    }),
+  );
 
   return Response.json({
     sessionId: createdSession.id,

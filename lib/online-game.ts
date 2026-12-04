@@ -1,6 +1,6 @@
 import type { GameState, UnoPlayer } from "./uno-engine";
 
-function hiddenCards(playerId: string, count: number) {
+export function hiddenCards(playerId: string, count: number) {
   return Array.from({ length: count }, (_, index) => ({
     id: "hidden-" + playerId + "-" + index,
     color: "wild" as const,
@@ -10,7 +10,7 @@ function hiddenCards(playerId: string, count: number) {
 }
 
 export function playerGameView(state: GameState, playerId: string, teamMode = false, revealAll = false): GameState {
-  const { adminPlayerIds: _ignoredAdminIds, ...safeBase } = state;
+  const { adminPlayerIds: _ignoredAdminIds, recentActionIds: _ignoredActions, ...safeBase } = state;
   const ownIndex = state.players.findIndex((player) => player.id === playerId);
   const partnerId = teamMode && state.players.length === 4 && ownIndex >= 0
     ? state.players[(ownIndex + 2) % 4]?.id
@@ -27,8 +27,10 @@ export function playerGameView(state: GameState, playerId: string, teamMode = fa
   };
 }
 
-export function publicGameView(state: GameState): Omit<GameState, "drawPile" | "adminPlayerIds"> & { drawPile: []; players: UnoPlayer[] } {
-  const { adminPlayerIds: _ignoredAdminIds, ...safeBase } = state;
+export function publicGameView(
+  state: GameState,
+): Omit<GameState, "drawPile" | "adminPlayerIds" | "recentActionIds"> & { drawPile: []; players: UnoPlayer[] } {
+  const { adminPlayerIds: _ignoredAdminIds, recentActionIds: _ignoredActions, ...safeBase } = state;
   return {
     ...safeBase,
     drawPile: [],

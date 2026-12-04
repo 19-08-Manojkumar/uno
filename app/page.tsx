@@ -4,6 +4,8 @@ import { type CSSProperties, type MouseEvent, useCallback, useEffect, useId, use
 import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "framer-motion";
 import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
 import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, HouseRules, MERCY_HAND_LIMIT, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
+import { applyRoomBroadcastToState, predictOptimisticAction, shouldApplySyncSnapshot, type ClientGameAction } from "../lib/optimistic-uno";
+import { roomChannelName, type RoomActionBroadcast } from "../lib/realtime-broadcast";
 import { supabase } from "../lib/supabase";
 
 type View = "home" | "create" | "join" | "lobby" | "game";
@@ -11,6 +13,48 @@ type Profile = { id: string; name: string; avatar: string };
 type RoomPlayer = Profile & { ready: boolean; host?: boolean; connected?: boolean };
 type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number };
 type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState; adminAccess?: boolean };
+
+function createActionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `act-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const ACTIVE_ROOM_STORAGE_KEY = "uno-arena-active-room";
+
+type StoredRoomPointer = {
+  roomId: string;
+  room: string;
+  roomHostId: string;
+  maxPlayers: number;
+  startingCards: number;
+  roomRules: HouseRules;
+  teamMode: boolean;
+};
+
+function saveActiveRoomPointer(pointer: StoredRoomPointer | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (!pointer) window.sessionStorage.removeItem(ACTIVE_ROOM_STORAGE_KEY);
+    else window.sessionStorage.setItem(ACTIVE_ROOM_STORAGE_KEY, JSON.stringify(pointer));
+  } catch {
+    // Ignore storage quota / privacy mode restrictions cleanly.
+  }
+}
+
+function readActiveRoomPointer(): StoredRoomPointer | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_ROOM_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredRoomPointer>;
+    if (!parsed.roomId || !parsed.room || !parsed.roomHostId) return null;
+    return parsed as StoredRoomPointer;
+  } catch {
+    return null;
+  }
+}
 
 async function ensureOnlineProfile(profile: Profile): Promise<Profile> {
   if (!supabase) throw new Error("Add your Supabase project URL and publishable key to .env.local, then restart the app.");
@@ -528,6 +572,13 @@ function CardCornerBadge({ card, bottom = false }: { card: Card; bottom?: boolea
 }
 
 function CardView({ card, playable, onClick, small = false }: { card: Card; playable?: boolean; onClick?: () => void; small?: boolean }) {
+  if (card.id.startsWith("hidden-")) {
+    return (
+      <motion.div className={`uno-card pending-hidden-card ${small ? "small" : ""}`} aria-hidden="true">
+        <UnoCardBackArt />
+      </motion.div>
+    );
+  }
   const wild = card.color === "wild";
   const drawCard = ["draw2", "draw4", "wild4", "draw6", "draw10"].includes(card.kind);
   const wildDrawCard = wild && drawCard;
@@ -935,10 +986,71 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [muted, setMuted] = useState(false);
   const [adminAccess, setAdminAccess] = useState(false);
+  const [serverTurnStartedAt, setServerTurnStartedAt] = useState<string | null>(null);
+  const [pendingActionCount, setPendingActionCount] = useState(0);
+
+  type QueuedMove = {
+    actionId: string;
+    action: ClientGameAction;
+    extra: { cardId?: string; color?: Exclude<Color, "wild"> };
+    playedCard?: Card;
+  };
+
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const roomIdRef = useRef(roomId);
+  roomIdRef.current = roomId;
+  const roomHostIdRef = useRef(roomHostId);
+  roomHostIdRef.current = roomHostId;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const teamModeRef = useRef(teamMode);
+  teamModeRef.current = teamMode;
+  const adminAccessRef = useRef(adminAccess);
+  adminAccessRef.current = adminAccess;
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+
+  const confirmedSnapshotRef = useRef<OnlineSnapshot | null>(null);
+  const moveQueueRef = useRef<QueuedMove[]>([]);
+  const moveInFlightRef = useRef(false);
+  const inFlightActionRef = useRef<QueuedMove | null>(null);
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const animatedBroadcastDrawVersionRef = useRef(-1);
+
+  const [drawPending, setDrawPending] = useState(false);
 
   const commitGame = (next: GameState) => {
     gameRef.current = next;
     setGame(next);
+  };
+
+  const resetOnlineSessionState = (clearStoredRoom = true) => {
+    moveQueueRef.current = [];
+    moveInFlightRef.current = false;
+    inFlightActionRef.current = null;
+    confirmedSnapshotRef.current = null;
+    syncInFlightRef.current = null;
+    sessionVersionRef.current = 0;
+    animatedBroadcastDrawVersionRef.current = -1;
+    setPendingActionCount(0);
+    setDrawPending(false);
+    setSessionId(null);
+    setRoomId(null);
+    setRoomHostId(null);
+    setServerTurnStartedAt(null);
+    setGame(null);
+    gameRef.current = null;
+    setPlayers([]);
+    setSelectedCard(null);
+    setCardFlight(null);
+    setDrawFlights([]);
+    if (clearStoredRoom) saveActiveRoomPointer(null);
+  };
+
+  const leaveToHome = () => {
+    resetOnlineSessionState(true);
+    setView("home");
   };
 
   useEffect(() => {
@@ -948,40 +1060,153 @@ export default function Home() {
     setProfileReady(true);
     const sharedRoom = new URLSearchParams(window.location.search).get("room")?.toUpperCase();
     if (sharedRoom && /^[A-Z0-9]{6}$/.test(sharedRoom)) {
+      saveActiveRoomPointer(null);
       setJoinCode(sharedRoom);
       setView("join");
+      return;
     }
+
+    const storedRoom = readActiveRoomPointer();
+    if (!storedRoom || !supabase) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { data: { session } } = await supabase!.auth.getSession();
+        if (!session?.user || cancelled) return;
+        const identity: Profile = {
+          id: session.user.id,
+          name: savedProfile.name,
+          avatar: savedProfile.avatar,
+        };
+        const result = await onlineRequest<OnlineSnapshot | { state: null }>(
+          "/api/game/state?roomId=" + encodeURIComponent(storedRoom.roomId),
+        );
+        if (cancelled) return;
+        setProfile(identity);
+        setRoomId(storedRoom.roomId);
+        setRoom(storedRoom.room);
+        setRoomHostId(storedRoom.roomHostId);
+        setMaxPlayers(storedRoom.maxPlayers);
+        setStartingCards(storedRoom.startingCards);
+        setRoomRules({ ...DEFAULT_RULES, ...(storedRoom.roomRules || {}) });
+        setTeamMode(Boolean(storedRoom.teamMode));
+
+        if (result.state) {
+          const snapshot = result as OnlineSnapshot;
+          confirmedSnapshotRef.current = snapshot;
+          sessionVersionRef.current = snapshot.version;
+          setSessionId(snapshot.sessionId);
+          setAdminAccess(Boolean(snapshot.adminAccess));
+          setServerTurnStartedAt(snapshot.turnStartedAt);
+          gameRef.current = snapshot.state;
+          setGame(snapshot.state);
+          setRoundStartedAt(Date.now());
+          setDealPhase(false);
+          setView("game");
+        } else {
+          const roomPlayers = await fetchRoomPlayers(storedRoom.roomId, storedRoom.roomHostId);
+          if (cancelled || !roomPlayers.some((p) => p.id === identity.id)) {
+            saveActiveRoomPointer(null);
+            return;
+          }
+          setPlayers(roomPlayers);
+          setView("lobby");
+        }
+      } catch {
+        if (!cancelled) saveActiveRoomPointer(null);
+      }
+    })();
+    return () => { cancelled = true; };
   }, []);
   useEffect(() => {
-    if (view !== "lobby" || !roomId || !supabase) return;
+    if (!roomId || !supabase || (view !== "lobby" && view !== "game")) return;
     let active = true;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempts = 0;
+
     const refreshPlayers = async () => {
+      if (!active || !roomIdRef.current) return;
       try {
-        const current = await fetchRoomPlayers(roomId, roomHostId || "");
+        const current = await fetchRoomPlayers(roomIdRef.current, roomHostIdRef.current || "");
         if (active) setPlayers(current);
       } catch (error) {
-        if (active) setNotice(error instanceof Error ? error.message : "Could not refresh the room.");
+        if (active && viewRef.current === "lobby") {
+          setNotice(error instanceof Error ? error.message : "Could not refresh the room.");
+        }
       }
     };
-    const channel = supabase.channel("room-lobby-" + roomId)
-      .on("postgres_changes", { event: "*", schema: "public", table: "room_players", filter: "room_id=eq." + roomId }, () => { void refreshPlayers(); })
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, () => { void syncOnlineGame(); })
-      .subscribe((status) => { if (status === "SUBSCRIBED") void refreshPlayers(); });
-    void refreshPlayers();
-    return () => { active = false; void supabase?.removeChannel(channel); };
-  }, [view, roomId, roomHostId]);
-  useEffect(() => {
-    if (view !== "game" || !roomId || !sessionId || !supabase) return;
-    const channel = supabase.channel("room-game-" + roomId)
+
+    const topic = roomChannelName(roomId);
+    const channel = supabase
+      .channel(topic, { config: { broadcast: { self: false } } })
+      .on("broadcast", { event: "room_players" }, () => {
+        if (active) void refreshPlayers();
+      })
+      .on("broadcast", { event: "game_started" }, () => {
+        if (active) void syncOnlineGame();
+      })
+      .on("broadcast", { event: "game_action" }, ({ payload }) => {
+        if (active && payload) handleBroadcastAction(payload as RoomActionBroadcast);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "room_players", filter: "room_id=eq." + roomId }, () => {
+        if (active) void refreshPlayers();
+      })
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, () => {
+        if (active) void syncOnlineGame();
+      })
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, (payload) => {
         const changed = payload.new as { id?: string; version?: number };
-        if (changed.id !== sessionId || typeof changed.version !== "number" || changed.version <= sessionVersionRef.current) return;
+        if (!active || changed.id !== sessionIdRef.current || typeof changed.version !== "number") return;
+        if (changed.version <= sessionVersionRef.current) return;
         void syncOnlineGame();
       })
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "game_sessions", filter: "room_id=eq." + roomId }, () => { void syncOnlineGame(); })
-      .subscribe((status) => { if (status === "SUBSCRIBED") void syncOnlineGame(); });
-    return () => { void supabase?.removeChannel(channel); };
-  }, [view, roomId, sessionId]);
+      .subscribe((status) => {
+        if (!active) return;
+        if (status === "SUBSCRIBED") {
+          reconnectAttempts = 0;
+          void refreshPlayers();
+          if (viewRef.current === "lobby") {
+            void channel.send({
+              type: "broadcast",
+              event: "room_players",
+              payload: { type: "room_players", roomId, actorId: profileRef.current.id },
+            });
+          }
+          if (viewRef.current === "game" || sessionIdRef.current) {
+            void syncOnlineGame();
+          }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          if (reconnectTimer) window.clearTimeout(reconnectTimer);
+          const delayMs = Math.min(5000, 1000 * Math.pow(1.6, reconnectAttempts));
+          reconnectAttempts += 1;
+          reconnectTimer = window.setTimeout(() => {
+            if (!active) return;
+            if (viewRef.current === "lobby") void refreshPlayers();
+            if (viewRef.current === "game" || sessionIdRef.current) void syncOnlineGame();
+            channel.subscribe();
+          }, delayMs);
+        }
+      });
+
+    const handleRecover = () => {
+      if (!active || document.visibilityState === "hidden") return;
+      if (viewRef.current === "lobby") void refreshPlayers();
+      if (viewRef.current === "game" || sessionIdRef.current) void syncOnlineGame();
+    };
+    window.addEventListener("online", handleRecover);
+    document.addEventListener("visibilitychange", handleRecover);
+
+    if (viewRef.current === "lobby") void refreshPlayers();
+    else void syncOnlineGame();
+
+    return () => {
+      active = false;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      window.removeEventListener("online", handleRecover);
+      document.removeEventListener("visibilitychange", handleRecover);
+      void supabase?.removeChannel(channel);
+    };
+  }, [roomId, view === "lobby" || view === "game"]);
   useEffect(() => { if (profileReady) localStorage.setItem("uno-arena-profile", JSON.stringify(profile)); }, [profile, profileReady]);
   useEffect(() => { if (profileReady) { setDraftName(profile.name); setSelectedAvatar(profile.avatar); } }, [profile.id, profileReady]);
   useEffect(() => { if (notice) { const timer = setTimeout(() => setNotice(""), 2600); return () => clearTimeout(timer); } }, [notice]);
@@ -1021,12 +1246,22 @@ export default function Home() {
         });
         if (error || !data) throw error || new Error("Supabase did not create the room.");
         const created = (Array.isArray(data) ? data[0] : data) as { id: string; code: string; host_id: string };
+        resetOnlineSessionState(false);
         setProfile(identity);
         sessionVersionRef.current = 0;
         setRoomId(created.id);
         setRoomHostId(created.host_id);
         setRoom(created.code);
         setSessionId(null);
+        saveActiveRoomPointer({
+          roomId: created.id,
+          room: created.code,
+          roomHostId: created.host_id,
+          maxPlayers,
+          startingCards,
+          roomRules,
+          teamMode,
+        });
         setPlayers(await fetchRoomPlayers(created.id, created.host_id));
         setView("lobby");
       } catch (error) {
@@ -1044,6 +1279,8 @@ export default function Home() {
         const { data, error } = await supabase!.rpc("join_room", { room_code: code });
         if (error || !data) throw error || new Error("No room was returned.");
         const joined = (Array.isArray(data) ? data[0] : data) as { id: string; code: string; host_id: string; max_players: number; starting_cards: number; house_rules: HouseRules; team_mode: boolean };
+        const joinedRules = { ...DEFAULT_RULES, ...(joined.house_rules || {}) };
+        resetOnlineSessionState(false);
         setProfile(identity);
         sessionVersionRef.current = 0;
         setRoomId(joined.id);
@@ -1051,9 +1288,18 @@ export default function Home() {
         setRoom(joined.code);
         setMaxPlayers(joined.max_players);
         setStartingCards(joined.starting_cards);
-        setRoomRules({ ...DEFAULT_RULES, ...(joined.house_rules || {}) });
+        setRoomRules(joinedRules);
         setTeamMode(joined.team_mode);
         setSessionId(null);
+        saveActiveRoomPointer({
+          roomId: joined.id,
+          room: joined.code,
+          roomHostId: joined.host_id,
+          maxPlayers: joined.max_players,
+          startingCards: joined.starting_cards,
+          roomRules: joinedRules,
+          teamMode: joined.team_mode,
+        });
         setPlayers(await fetchRoomPlayers(joined.id, joined.host_id));
         setView("lobby");
       } catch (error) {
@@ -1103,6 +1349,12 @@ export default function Home() {
           sessionVersionRef.current = result.version;
           setSessionId(result.sessionId);
           setAdminAccess(Boolean(result.adminAccess));
+          setServerTurnStartedAt(result.turnStartedAt);
+          confirmedSnapshotRef.current = result;
+          moveQueueRef.current = [];
+          moveInFlightRef.current = false;
+          inFlightActionRef.current = null;
+          setPendingActionCount(0);
           gameRef.current = result.state;
           setGame(result.state);
           setSelectedCard(null);
@@ -1144,9 +1396,15 @@ export default function Home() {
     const flights: CardFlight[] = [];
     let delay = initialDelay;
     for (const player of after.players) {
-      if (roomId && player.id !== profile.id) continue;
-      const previousCards = new Set(before.players.find((item) => item.id === player.id)?.hand.map((card) => card.id) ?? []);
-      const addedCards = player.hand.filter((card) => !previousCards.has(card.id));
+      const prevPlayer = before.players.find((item) => item.id === player.id);
+      const prevHand = prevPlayer?.hand ?? [];
+      const previousCards = new Set(prevHand.map((card) => card.id));
+      let addedCards = player.hand.filter((card) => !previousCards.has(card.id));
+      // For masked hands or self placeholder -> real card swaps, size the flight by actual delta cleanly.
+      if (addedCards.length > Math.max(0, player.hand.length - prevHand.length)) {
+        const deltaCount = Math.max(0, player.hand.length - prevHand.length);
+        addedCards = deltaCount > 0 ? addedCards.slice(-deltaCount) : [];
+      }
       addedCards.forEach((card, index) => {
         flights.push({
           card,
@@ -1166,11 +1424,20 @@ export default function Home() {
     }, delay + 800);
   };
 
+  const animateOptimisticMaskedDraw = (targetId: string) => {
+    const id = ++flightIdRef.current;
+    const stub: Card = { id: `optimistic-draw-${id}`, color: "wild", kind: "wild", value: null };
+    setDrawFlights((current) => [...current, { card: stub, id, kind: "deal", targetId, delay: 0 }]);
+    window.setTimeout(() => {
+      setDrawFlights((current) => current.filter((flight) => flight.id !== id));
+    }, 680);
+  };
+
   const handleDraw = () => {
     const current = gameRef.current;
     if (!current || !canDraw(current, profile.id)) return;
     if (roomId && sessionId) {
-      void submitOnlineAction("draw");
+      enqueueOnlineMove("draw");
       return;
     }
     const nextGame = drawCards(current, 1, profile.id);
@@ -1224,11 +1491,267 @@ export default function Home() {
 
   const copy = async (value: string, label: string) => { await navigator.clipboard?.writeText(value); setCopied(label); setTimeout(() => setCopied(""), 1600); };
 
+  const syncOnlineGame = async (options: { force?: boolean; rollback?: boolean } = {}): Promise<void> => {
+    const activeRoomId = roomIdRef.current;
+    if (!activeRoomId) return;
+    if (syncInFlightRef.current && !options.rollback) return syncInFlightRef.current;
+
+    const task = (async () => {
+      try {
+        const result = await onlineRequest<OnlineSnapshot | { state: null }>("/api/game/state?roomId=" + encodeURIComponent(activeRoomId));
+        if (!result.state) return;
+        const snapshot = result as OnlineSnapshot;
+        const isNewSession = snapshot.sessionId !== sessionIdRef.current;
+        if (
+          !shouldApplySyncSnapshot({
+            isNewSession,
+            incomingVersion: snapshot.version,
+            currentVersion: sessionVersionRef.current,
+            hasPendingMoves: moveInFlightRef.current || moveQueueRef.current.length > 0,
+            rollback: options.rollback,
+          })
+        ) {
+          return;
+        }
+        if (isNewSession) {
+          moveQueueRef.current = [];
+          moveInFlightRef.current = false;
+          inFlightActionRef.current = null;
+          setPendingActionCount(0);
+          setDrawPending(false);
+          sessionVersionRef.current = -1;
+          animatedBroadcastDrawVersionRef.current = -1;
+        }
+
+        const prevGame = gameRef.current;
+        confirmedSnapshotRef.current = snapshot;
+        sessionVersionRef.current = snapshot.version;
+        setSessionId(snapshot.sessionId);
+        setAdminAccess(Boolean(snapshot.adminAccess));
+        setServerTurnStartedAt(snapshot.turnStartedAt);
+        if (!isNewSession && prevGame && animatedBroadcastDrawVersionRef.current < snapshot.version) {
+          animateAddedCards(prevGame, snapshot.state, 0);
+        }
+        gameRef.current = snapshot.state;
+        setGame(snapshot.state);
+        if (isNewSession) {
+          setSelectedCard(null);
+          setRoundStartedAt(Date.now());
+        } else {
+          if (!snapshot.state.pendingColorSelection || snapshot.state.pendingColorSelection.playerId !== profileRef.current.id) {
+            setSelectedCard(null);
+          }
+          setRoundStartedAt((current) => current ?? Date.now());
+        }
+        setDealPhase(false);
+        setView("game");
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Could not sync the online game.");
+      }
+    })();
+
+    syncInFlightRef.current = task.finally(() => {
+      if (syncInFlightRef.current === task) syncInFlightRef.current = null;
+    });
+    return syncInFlightRef.current;
+  };
+
+  const handleBroadcastAction = (event: RoomActionBroadcast) => {
+    if (event.roomId !== roomIdRef.current) return;
+    if (event.sessionId !== sessionIdRef.current) {
+      void syncOnlineGame({ force: true });
+      return;
+    }
+    if (event.version <= sessionVersionRef.current) return;
+    // Let our own pending local action settle its authoritative response cleanly without fighting Broadcast.
+    if (moveInFlightRef.current || moveQueueRef.current.length > 0) return;
+    const current = gameRef.current;
+    if (!current) {
+      void syncOnlineGame({ force: true });
+      return;
+    }
+
+    const prevVersion = sessionVersionRef.current;
+    sessionVersionRef.current = event.version;
+    setServerTurnStartedAt(event.turnStartedAt);
+
+    const applied = applyRoomBroadcastToState(
+      current,
+      profileRef.current.id,
+      event,
+      prevVersion,
+      teamModeRef.current,
+      adminAccessRef.current,
+    );
+
+    if (applied.newlyPlayedCards.length > 0 && event.action !== "display_name") {
+      const topPlayed = applied.newlyPlayedCards[applied.newlyPlayedCards.length - 1];
+      animateCard(topPlayed, event.status === "won" ? "win" : "play", event.actorId);
+    }
+    if (applied.addedCardsPlayerIds.length > 0) {
+      animatedBroadcastDrawVersionRef.current = event.version;
+      animateAddedCards(current, applied.state, applied.newlyPlayedCards.length > 0 ? 180 : 0);
+    }
+
+    gameRef.current = applied.state;
+    setGame(applied.state);
+
+    if (applied.needsPrivateSync) {
+      void syncOnlineGame();
+    }
+  };
+
+  const flushMoveQueue = async () => {
+    if (moveInFlightRef.current) return;
+    moveInFlightRef.current = true;
+    try {
+      while (moveQueueRef.current.length > 0) {
+        const nextItem = moveQueueRef.current[0];
+        const activeSessionId = sessionIdRef.current;
+        if (!activeSessionId) break;
+        inFlightActionRef.current = nextItem;
+
+        try {
+          const result = await onlineRequest<OnlineSnapshot>("/api/game/action", {
+            sessionId: activeSessionId,
+            version: sessionVersionRef.current,
+            actionId: nextItem.actionId,
+            action: nextItem.action,
+            ...nextItem.extra,
+          });
+
+          moveQueueRef.current.shift();
+          inFlightActionRef.current = null;
+          setPendingActionCount(moveQueueRef.current.length);
+          if (nextItem.action === "draw") setDrawPending(false);
+
+          sessionVersionRef.current = result.version;
+          setSessionId(result.sessionId);
+          setAdminAccess(Boolean(result.adminAccess));
+          setServerTurnStartedAt(result.turnStartedAt);
+          confirmedSnapshotRef.current = result;
+
+          // Only update React state once the tail of the optimistic chain drains so intermediate steps don't flicker UI.
+          if (moveQueueRef.current.length === 0) {
+            const previousUI = gameRef.current;
+            if (nextItem.action === "play" || nextItem.action === "choose_color") {
+              // Preserve the ongoing optimistic card flight without restarting it; sync only newly revealed server cards if needed.
+              if (previousUI) {
+                const viewerBefore = previousUI.players.find((p) => p.id === profileRef.current.id);
+                const viewerAfter = result.state.players.find((p) => p.id === profileRef.current.id);
+                const hasHiddenDiff = viewerBefore?.hand.some((c) => c.id.startsWith("hidden-")) ||
+                  (viewerAfter && viewerBefore && viewerAfter.hand.length > viewerBefore.hand.length);
+                if (hasHiddenDiff) animateAddedCards(previousUI, result.state, 0);
+              }
+            }
+            gameRef.current = result.state;
+            setGame(result.state);
+            if (!result.state.pendingColorSelection) setSelectedCard(null);
+          }
+        } catch (error) {
+          // Reject or conflict: abort remaining optimistic chain, roll back cleanly, and resync authoritative state.
+          moveQueueRef.current = [];
+          inFlightActionRef.current = null;
+          setPendingActionCount(0);
+          setDrawPending(false);
+          setSelectedCard(null);
+          setCardFlight(null);
+
+          const rollback = confirmedSnapshotRef.current;
+          if (rollback) {
+            sessionVersionRef.current = rollback.version;
+            gameRef.current = rollback.state;
+            setGame(rollback.state);
+            setServerTurnStartedAt(rollback.turnStartedAt);
+          }
+
+          setNotice(error instanceof Error ? error.message : "Could not confirm that move. Synced with table.");
+          moveInFlightRef.current = false;
+          await syncOnlineGame({ rollback: true });
+          return;
+        }
+      }
+    } finally {
+      moveInFlightRef.current = false;
+      inFlightActionRef.current = null;
+    }
+  };
+
+  const enqueueOnlineMove = (
+    action: ClientGameAction,
+    extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
+    playedCard?: Card,
+  ) => {
+    const current = gameRef.current;
+    if (!current || !sessionIdRef.current) return;
+
+    const currentInFlight = inFlightActionRef.current;
+    const queuedTail = moveQueueRef.current[moveQueueRef.current.length - 1];
+    const hasPending = moveInFlightRef.current || moveQueueRef.current.length > 0;
+    const prevPendingAction = queuedTail?.action ?? currentInFlight?.action;
+
+    // Enforce single pending move with clean chaining only for Wild -> Choose Color and pre-call UNO -> Play.
+    const isValidChain =
+      (action === "choose_color" && prevPendingAction === "play") ||
+      (action === "play" && prevPendingAction === "declare_uno");
+    if (hasPending && !isValidChain) return;
+    if (action === "draw" && (drawPending || moveQueueRef.current.some((item) => item.action === "draw"))) return;
+
+    if (!confirmedSnapshotRef.current) {
+      confirmedSnapshotRef.current = {
+        sessionId: sessionIdRef.current,
+        version: sessionVersionRef.current,
+        turnStartedAt: serverTurnStartedAt ?? new Date().toISOString(),
+        state: current,
+        adminAccess: adminAccessRef.current,
+      };
+    }
+
+    const prediction = predictOptimisticAction(current, profile.id, action, extra);
+    if (!prediction.state) {
+      setNotice(prediction.error || "That move is not available.");
+      return;
+    }
+
+    // Trigger visual state and card animations immediately without waiting for network round-trip.
+    if (action === "play" && playedCard) {
+      animateCard(playedCard, prediction.state.status === "won" ? "win" : "play", profile.id);
+      animateAddedCards(current, prediction.state, 180);
+      setSelectedCard(prediction.state.pendingColorSelection?.playerId === profile.id ? playedCard : null);
+    } else if (action === "choose_color") {
+      setSelectedCard(null);
+      animateAddedCards(current, prediction.state, 80);
+    } else if (action === "draw") {
+      setDrawPending(true);
+      if (prediction.state === current || prediction.state.players.some((p) => p.hand.some((c) => c.id.startsWith("hidden-")))) {
+        animateOptimisticMaskedDraw(profile.id);
+      } else {
+        animateAddedCards(current, prediction.state);
+      }
+    } else if (action === "admin_pick") {
+      animateAddedCards(current, prediction.state);
+    }
+
+    if (prediction.state !== current) {
+      commitGame(prediction.state);
+    }
+    setServerTurnStartedAt(new Date().toISOString());
+
+    moveQueueRef.current.push({
+      actionId: createActionId(),
+      action,
+      extra,
+      playedCard,
+    });
+    setPendingActionCount(moveQueueRef.current.length);
+    void flushMoveQueue();
+  };
+
   const handlePlay = (card: Card) => {
     const current = gameRef.current;
     if (!current || activePlayer(current).id !== profile.id) return;
     if (roomId && sessionId) {
-      void submitOnlineAction("play", { cardId: card.id }, card);
+      enqueueOnlineMove("play", { cardId: card.id }, card);
       return;
     }
     const result = playCard(current, card.id, undefined, profile.id);
@@ -1244,8 +1767,7 @@ export default function Home() {
     const current = gameRef.current;
     if (!current) return;
     if (roomId && sessionId) {
-      void submitOnlineAction("choose_color", { color });
-      setSelectedCard(null);
+      enqueueOnlineMove("choose_color", { color });
       return;
     }
     const next = chooseGameColor(current, profile.id, color);
@@ -1259,14 +1781,56 @@ export default function Home() {
   const handleEndTurn = () => {
     const current = gameRef.current;
     if (!current) return;
-    if (roomId && sessionId) { void submitOnlineAction("end_turn"); return; }
+    if (roomId && sessionId) {
+      enqueueOnlineMove("end_turn");
+      return;
+    }
     commitGame(endTurn(current, profile.id));
   };
 
   const handleTimeout = () => {
     const current = gameRef.current;
     if (!current || current.status !== "playing") return;
-    if (roomId && sessionId) { void submitOnlineAction("timeout"); return; }
+    if (roomId && sessionId) {
+      if (moveInFlightRef.current || moveQueueRef.current.length > 0) return;
+      void (async () => {
+        const before = gameRef.current;
+        if (!before || !sessionIdRef.current) return;
+        try {
+          const result = await onlineRequest<OnlineSnapshot>("/api/game/action", {
+            sessionId: sessionIdRef.current,
+            version: sessionVersionRef.current,
+            actionId: createActionId(),
+            action: "timeout",
+          });
+          sessionVersionRef.current = result.version;
+          setSessionId(result.sessionId);
+          setAdminAccess(Boolean(result.adminAccess));
+          setServerTurnStartedAt(result.turnStartedAt);
+          confirmedSnapshotRef.current = result;
+          if (result.state.playedHistory.length > before.playedHistory.length) {
+            const autoPlayed = result.state.playedHistory[result.state.playedHistory.length - 1];
+            animateCard(autoPlayed, result.state.status === "won" ? "win" : "play", result.state.lastPlayerId);
+            animateAddedCards(before, result.state, 180);
+          } else {
+            animateAddedCards(before, result.state, 0);
+          }
+          gameRef.current = result.state;
+          setGame(result.state);
+          setSelectedCard(null);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (message.includes("not expired")) {
+            window.setTimeout(() => {
+              if (viewRef.current === "game" && !moveInFlightRef.current) void syncOnlineGame();
+            }, 550);
+          } else {
+            void syncOnlineGame({ rollback: true });
+          }
+        }
+      })();
+      return;
+    }
     const currentPlayer = activePlayer(current);
     if (current.pendingColorSelection?.playerId === currentPlayer.id) {
       const colored = chooseGameColor(current, currentPlayer.id, colors[Math.floor(Math.random() * colors.length)].key);
@@ -1286,61 +1850,11 @@ export default function Home() {
     commitGame(nextGame);
   };
 
-  const submitOnlineAction = async (
-    action: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout" | "admin_pick",
-    extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
-    playedCard?: Card,
-  ) => {
-    if (!sessionId || !gameRef.current) return;
-    const before = gameRef.current;
-    try {
-      const result = await onlineRequest<OnlineSnapshot>("/api/game/action", {
-        sessionId,
-        version: sessionVersionRef.current,
-        action,
-        ...extra,
-      });
-      sessionVersionRef.current = result.version;
-      setSessionId(result.sessionId);
-      setAdminAccess(Boolean(result.adminAccess));
-      if (playedCard) animateCard(playedCard, result.state.status === "won" ? "win" : "play", profile.id);
-      animateAddedCards(before, result.state, playedCard ? 180 : 0);
-      gameRef.current = result.state;
-      setGame(result.state);
-      if (action === "play") setSelectedCard(result.state.pendingColorSelection?.playerId === profile.id ? playedCard || null : null);
-      if (action === "choose_color") setSelectedCard(null);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Your move could not be sent.");
-      const message = error instanceof Error ? error.message : "";
-      if (message.includes("changed") || message.includes("already submitted")) void syncOnlineGame();
-    }
-  };
-
-  const syncOnlineGame = async () => {
-    if (!roomId) return;
-    try {
-      const result = await onlineRequest<OnlineSnapshot | { state: null }>("/api/game/state?roomId=" + encodeURIComponent(roomId));
-      if (!result.state) return;
-      const snapshot = result as OnlineSnapshot;
-      const isNewSession = snapshot.sessionId !== sessionId;
-      if (isNewSession) sessionVersionRef.current = -1;
-      if (snapshot.version < sessionVersionRef.current) return;
-      sessionVersionRef.current = snapshot.version;
-      setSessionId(snapshot.sessionId);
-      setAdminAccess(Boolean(snapshot.adminAccess));
-      gameRef.current = snapshot.state;
-      setGame(snapshot.state);
-      if (isNewSession) setRoundStartedAt(Date.now());
-      else setRoundStartedAt((current) => current ?? Date.now());
-      setDealPhase(false);
-      setView("game");
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not sync the online game.");
-    }
-  };
-
   const handleUno = () => {
-    if (roomId && sessionId) { void submitOnlineAction("declare_uno"); return; }
+    if (roomId && sessionId) {
+      enqueueOnlineMove("declare_uno");
+      return;
+    }
     const current = gameRef.current;
     if (current) commitGame(declareUno(current, profile.id));
   };
@@ -1349,7 +1863,7 @@ export default function Home() {
     const current = gameRef.current;
     if (!current || !adminAccess || activePlayer(current).id !== profile.id) return;
     if (roomId && sessionId) {
-      void submitOnlineAction("admin_pick", { cardId: card.id });
+      enqueueOnlineMove("admin_pick", { cardId: card.id });
       return;
     }
     const result = adminPickCard(current, profile.id, card.id);
@@ -1368,6 +1882,16 @@ export default function Home() {
         setAdminAccess(true);
         if (res.state) {
           if (typeof res.version === "number") sessionVersionRef.current = res.version;
+          if (res.turnStartedAt) setServerTurnStartedAt(res.turnStartedAt);
+          if (roomId && sessionId && typeof res.version === "number") {
+            confirmedSnapshotRef.current = {
+              sessionId,
+              version: res.version,
+              turnStartedAt: res.turnStartedAt ?? serverTurnStartedAt ?? new Date().toISOString(),
+              state: res.state,
+              adminAccess: true,
+            };
+          }
           gameRef.current = res.state;
           setGame(res.state);
         }
@@ -1378,6 +1902,7 @@ export default function Home() {
         setDraftName(res.updatedName);
         if (res.state) {
           if (typeof res.version === "number") sessionVersionRef.current = res.version;
+          if (res.turnStartedAt) setServerTurnStartedAt(res.turnStartedAt);
           gameRef.current = res.state;
           setGame(res.state);
         } else if (gameRef.current) {
@@ -1395,7 +1920,7 @@ export default function Home() {
     }
   };
 
-  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={() => setView("home")} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} />;
+  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} />;
 
   return <main className={`shell ${view}-view`}>
     <div className="noise" />
@@ -1404,11 +1929,11 @@ export default function Home() {
       <span className="home-orb orb-b" />
       <span className="home-orb orb-c" />
     </div>
-    <nav className="topbar"><Brand /><div className="nav-links"><button onClick={() => setView("home")}>Home</button><button onClick={() => { const el = document.getElementById("rules"); if (el) el.scrollIntoView({ behavior: "smooth" }); else setNotice("Match color, number, or symbol. Play Wilds to call colors, and hit UNO at 1 card!"); }}>How to play</button><button className="icon-button" onClick={() => setMuted(!muted)} aria-label="Toggle sound">{muted ? <Volume2 size={18} /> : <Mic size={18} />}</button><div className="nav-profile"><span>{profile.avatar}</span><strong>{profile.name}</strong></div></div><button className="menu-button"><Menu size={22} /></button></nav>
+    <nav className="topbar"><Brand /><div className="nav-links"><button onClick={() => leaveToHome()}>Home</button><button onClick={() => { const el = document.getElementById("rules"); if (el) el.scrollIntoView({ behavior: "smooth" }); else setNotice("Match color, number, or symbol. Play Wilds to call colors, and hit UNO at 1 card!"); }}>How to play</button><button className="icon-button" onClick={() => setMuted(!muted)} aria-label="Toggle sound">{muted ? <Volume2 size={18} /> : <Mic size={18} />}</button><div className="nav-profile"><span>{profile.avatar}</span><strong>{profile.name}</strong></div></div><button className="menu-button"><Menu size={22} /></button></nav>
     {view === "home" && <HomeView profile={profile} setView={setView} setDraftName={setDraftName} draftName={draftName} selectedAvatar={selectedAvatar} setSelectedAvatar={setSelectedAvatar} saveProfile={saveProfile} />}
-    {view === "create" && <CreateRoomView room={room} copiedRoom={copied === "room"} onCopyRoom={() => copy(room, "room")} onRefreshRoom={() => setRoom(roomCode())} maxPlayers={maxPlayers} setMaxPlayers={setMaxPlayers} startingCards={startingCards} setStartingCards={setStartingCards} roomRules={roomRules} setRoomRules={setRoomRules} teamMode={teamMode} setTeamMode={setTeamMode} onBack={() => setView("home")} onCreate={createRoom} />}
-    {view === "join" && <JoinView code={joinCode} setCode={setJoinCode} onBack={() => setView("home")} onJoin={joinRoom} onPasteError={() => setNotice("Clipboard unavailable \u2014 type the 6-character code directly.")} />}
-    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={() => setView("home")} onStart={startRound} />}
+    {view === "create" && <CreateRoomView room={room} copiedRoom={copied === "room"} onCopyRoom={() => copy(room, "room")} onRefreshRoom={() => setRoom(roomCode())} maxPlayers={maxPlayers} setMaxPlayers={setMaxPlayers} startingCards={startingCards} setStartingCards={setStartingCards} roomRules={roomRules} setRoomRules={setRoomRules} teamMode={teamMode} setTeamMode={setTeamMode} onBack={leaveToHome} onCreate={createRoom} />}
+    {view === "join" && <JoinView code={joinCode} setCode={setJoinCode} onBack={leaveToHome} onJoin={joinRoom} onPasteError={() => setNotice("Clipboard unavailable \u2014 type the 6-character code directly.")} />}
+    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={leaveToHome} onStart={startRound} />}
     <AnimatePresence>{notice && <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }} className="toast">{notice}</motion.div>}</AnimatePresence>
   </main>;
 }
@@ -2456,7 +2981,7 @@ function AdminDeckModal({
   );
 }
 
-type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }> };
+type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }> };
 
 
 function StopwatchIcon() {
@@ -3069,7 +3594,7 @@ function GameBoard(props: GameBoardProps) {
     }
     setRenameOpen(false);
   };
-  const turnKey = `${active.id}-${game.playedHistory.length}-${game.drawnCardId ?? ""}-${game.pendingColorSelection?.cardId ?? ""}-${game.pendingDraw}-${game.lastAction}`;
+  const turnKey = `${active.id}-${game.playedHistory.length}-${game.drawnCardId ?? ""}-${game.pendingColorSelection?.cardId ?? ""}-${game.pendingDraw}-${active.saidUno ? "u" : ""}`;
   const playOrigin = seatOriginCoords(props.cardFlight?.sourceId, game, profile.id);
   const winFlightKeys = useMemo(() => buildCircularWinKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
   const playArcKeys = useMemo(() => buildPlayArcKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
@@ -3088,10 +3613,23 @@ function GameBoard(props: GameBoardProps) {
   }, [roundStartedAt, game.status]);
 
   useEffect(() => {
-    if (game.status !== "playing" || dealPhase) return;
-    const timeout = window.setTimeout(() => onTimeoutRef.current(), TURN_TIMEOUT_MS);
+    if (game.status !== "playing" || dealPhase || props.pendingAction) return;
+    let remainingMs = TURN_TIMEOUT_MS;
+    if (props.serverTurnStartedAt) {
+      const startedMs = Date.parse(props.serverTurnStartedAt);
+      if (Number.isFinite(startedMs)) {
+        const elapsedMs = Math.max(0, Date.now() - startedMs);
+        const observerPad = active.id === profile.id
+          ? 250
+          : props.isHost
+            ? 2400
+            : 4200;
+        remainingMs = Math.max(250, TURN_TIMEOUT_MS - elapsedMs + observerPad);
+      }
+    }
+    const timeout = window.setTimeout(() => onTimeoutRef.current(), remainingMs);
     return () => window.clearTimeout(timeout);
-  }, [turnKey, game.status, dealPhase]);
+  }, [turnKey, game.status, dealPhase, props.pendingAction, props.serverTurnStartedAt, active.id, profile.id]);
 
   useEffect(() => {
     const prevLen = prevHistoryLenRef.current;
@@ -3265,8 +3803,8 @@ function GameBoard(props: GameBoardProps) {
         <div className="uno-draw-station">
           {yourTurn && game.pendingDraw > 0 && <div className="draw-penalty-hint">DRAW +{game.pendingDraw}</div>}
           <button
-            disabled={!canDraw(game, profile.id)}
-            className={"uno-draw-pile" + (yourTurn && canDraw(game, profile.id) ? " ready" : "")}
+            disabled={!canDraw(game, profile.id) || props.drawPending}
+            className={"uno-draw-pile" + (yourTurn && canDraw(game, profile.id) && !props.drawPending ? " ready" : "")}
             onClick={props.onDraw}
             title={`Draw pile (${game.drawPile.length} cards left)`}
             aria-label={game.pendingDraw ? "Draw " + game.pendingDraw + " penalty cards" : `Draw a card (${game.drawPile.length} left)`}

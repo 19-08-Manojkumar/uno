@@ -7,6 +7,7 @@ import {
 } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
 import { playerGameView, publicGameView } from "../../../../lib/online-game";
+import { buildRoomActionBroadcast, publishRoomBroadcast } from "../../../../lib/realtime-broadcast";
 import type { GameState } from "../../../../lib/uno-engine";
 
 export const runtime = "nodejs";
@@ -126,6 +127,21 @@ export async function POST(request: NextRequest) {
   }
 
   const savedSession = (Array.isArray(saved) ? saved[0] : saved) as { id: string; version: number; turn_started_at: string };
+  await publishRoomBroadcast(
+    authorized.admin,
+    session.room_id,
+    "game_action",
+    buildRoomActionBroadcast({
+      roomId: session.room_id,
+      sessionId: session.id,
+      version: savedSession.version,
+      turnStartedAt: savedSession.turn_started_at,
+      actorId: playerId,
+      action: "display_name",
+      beforeHistoryLength: canonical.playedHistory.length,
+      nextState,
+    }),
+  );
   return Response.json({
     mode: "profile",
     updatedName: cleaned,

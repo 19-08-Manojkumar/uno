@@ -28,6 +28,8 @@ import {
   signAdminToken,
   verifyAdminToken,
 } from "./admin-auth";
+import { applyRoomBroadcastToState, predictOptimisticAction, shouldApplySyncSnapshot } from "./optimistic-uno";
+import { buildRoomActionBroadcast, buildRoomStartBroadcast, roomChannelName } from "./realtime-broadcast";
 
 const players = [
   { id: "human", name: "Human", avatar: "H" },
@@ -767,5 +769,202 @@ describe("UNO engine and table rules", () => {
       if (prev === undefined) delete process.env.UNO_ADMIN_SECRET;
       else process.env.UNO_ADMIN_SECRET = prev;
     }
+  });
+
+  it("predicts instant Wild and Wild+4 optimistic moves over masked online state without leaking or stalling", () => {
+    const wildPlus4 = card("h-wild4", "wild", "wild4");
+    const canonical = table({
+      count: 3,
+      color: "red",
+      rules: { stacking: true, stackWild4: true },
+      humanHand: [wildPlus4, card("h-keep", "red", "number", 2)],
+      botHand: [card("bot-secret-1", "blue", "number", 4), card("bot-secret-2", "green", "number", 8)],
+      guestHand: [card("guest-secret-1", "yellow", "number", 5)],
+      drawPile: [card("d-top-1", "green", "number", 9), card("d-top-2", "blue", "number", 3)],
+    });
+
+    const maskedForHuman = playerGameView(canonical, "human", false, false);
+    const stepPlay = predictOptimisticAction(maskedForHuman, "human", "play", { cardId: wildPlus4.id });
+    expect(stepPlay.error).toBeUndefined();
+    expect(stepPlay.state!.pendingColorSelection?.cardId).toBe(wildPlus4.id);
+    expect(stepPlay.state!.discardPile.at(-1)?.id).toBe(wildPlus4.id);
+
+    const stepColor = predictOptimisticAction(stepPlay.state!, "human", "choose_color", { color: "blue" });
+    expect(stepColor.error).toBeUndefined();
+    expect(stepColor.state!.pendingColorSelection).toBeUndefined();
+    expect(stepColor.state!.currentColor).toBe("blue");
+    expect(stepColor.state!.pendingDraw).toBe(4);
+    expect(activePlayer(stepColor.state!).id).toBe("bot");
+  });
+
+  it("prevents dummy hidden wild stubs during masked online draws and Wild Pick / 7-0 moves", () => {
+    const redSeven = card("h-red-7", "red", "number", 7);
+    const wildPick = card("h-pick", "wild", "drawPile");
+    const keepGreen = card("h-green-3", "green", "number", 3);
+    const canonical = table({
+      count: 3,
+      color: "red",
+      rules: { sevenZero: true, drawUntilPlayable: true },
+      humanHand: [redSeven, wildPick, keepGreen],
+      botHand: [card("bot-1", "blue", "number", 5), card("bot-2", "yellow", "number", 1)],
+      guestHand: [card("guest-1", "green", "number", 6)],
+      drawPile: [card("real-red-4", "red", "number", 4), card("real-blue-8", "blue", "number", 8)],
+    });
+
+    const masked = playerGameView(canonical, "human", false, false);
+
+    // Penalty draw on masked deck clears pendingDraw and advances turn without placing 'hidden-' stubs in player hand.
+    const penaltyState = { ...masked, pendingDraw: 2, pendingKind: "draw2" as const };
+    const afterPenaltyDraw = predictOptimisticAction(penaltyState, "human", "draw").state!;
+    expect(afterPenaltyDraw.pendingDraw).toBe(0);
+    expect(activePlayer(afterPenaltyDraw).id).toBe("bot");
+    expect(afterPenaltyDraw.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
+
+    // Wild Pick choose_color on masked deck advances cleanly without false Mercy knockout.
+    const afterPlayPick = predictOptimisticAction(masked, "human", "play", { cardId: wildPick.id }).state!;
+    const afterPickColor = predictOptimisticAction(afterPlayPick, "human", "choose_color", { color: "blue" }).state!;
+    expect(afterPickColor.currentColor).toBe("blue");
+    expect(afterPickColor.players[1].eliminated).not.toBe(true);
+    expect(activePlayer(afterPickColor).id).toBe("guest");
+
+    // 7 swap on masked deck removes played 7 cleanly without putting 'hidden-' cards in user hand.
+    const afterSeven = predictOptimisticAction(masked, "human", "play", { cardId: redSeven.id }).state!;
+    expect(afterSeven.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
+    expect(afterSeven.players[0].hand.map((c) => c.id)).toEqual([wildPick.id, keepGreen.id]);
+    expect(activePlayer(afterSeven).id).toBe("bot");
+  });
+
+  it("builds card-safe room:{roomId} Broadcast payloads without exposing hands, drawPile, or internal action logs", () => {
+    const secretHumanCard = card("human-secret-1", "red", "number", 6);
+    const playedRed5 = card("bot-played-5", "red", "number", 5);
+    const secretDeckCard = card("deck-secret-top", "wild", "draw10");
+    const game = table({
+      count: 3,
+      color: "red",
+      humanHand: [secretHumanCard],
+      botHand: [playedRed5, card("bot-hidden-2", "green", "number", 9)],
+      guestHand: [card("guest-hidden-1", "yellow", "number", 1)],
+      drawPile: [secretDeckCard],
+    });
+    game.turnIndex = 1;
+    game.adminPlayerIds = ["human"];
+    game.recentActionIds = [{ actionId: "act-1", actorId: "bot", version: 2 }];
+
+    const afterBotPlay = playCard(game, playedRed5.id, undefined, "bot").state!;
+    expect(roomChannelName("room-uuid-1")).toBe("room:room-uuid-1");
+
+    const broadcast = buildRoomActionBroadcast({
+      roomId: "room-uuid-1",
+      sessionId: "session-uuid-1",
+      version: 2,
+      turnStartedAt: "2026-12-04T10:00:00.000Z",
+      actorId: "bot",
+      action: "play",
+      actionId: "act-1",
+      beforeHistoryLength: game.playedHistory.length,
+      nextState: afterBotPlay,
+    });
+    const startEvent = buildRoomStartBroadcast({
+      roomId: "room-uuid-1",
+      sessionId: "session-uuid-1",
+      version: 0,
+      turnStartedAt: "2026-12-04T10:00:00.000Z",
+      actorId: "human",
+    });
+    expect(startEvent.type).toBe("game_started");
+
+    const serialized = JSON.stringify(broadcast);
+    expect(serialized).not.toContain(secretHumanCard.id);
+    expect(serialized).not.toContain("bot-hidden-2");
+    expect(serialized).not.toContain("guest-hidden-1");
+    expect(serialized).not.toContain(secretDeckCard.id);
+    expect(serialized).not.toContain("adminPlayerIds");
+    expect(serialized).not.toContain("recentActionIds");
+    expect(broadcast.playedCardsDelta.map((c) => c.id)).toEqual([playedRed5.id]);
+    expect(broadcast.players.find((p) => p.id === "bot")?.cardCount).toBe(1);
+
+    // Strip internal logs in online view helpers too.
+    expect("recentActionIds" in publicGameView(afterBotPlay)).toBe(false);
+    expect("recentActionIds" in playerGameView(afterBotPlay, "human", false, false)).toBe(false);
+
+    // Applying safe Broadcast on Human's view keeps Human's own hand intact without needing a private hand fetch!
+    const humanViewBefore = playerGameView(game, "human", false, false);
+    const applied = applyRoomBroadcastToState(humanViewBefore, "human", broadcast, 1, false, false);
+    expect(applied.needsPrivateSync).toBe(false);
+    expect(applied.newlyPlayedCards.map((c) => c.id)).toEqual([playedRed5.id]);
+    expect(applied.state.players[0].hand).toEqual([secretHumanCard]);
+    expect(applied.state.players[1].hand).toHaveLength(1);
+    expect(activePlayer(applied.state).id).toBe("guest");
+  });
+
+  it("flags needsPrivateSync when an opponent move changes viewer's card count via draw penalty or version gap", () => {
+    const plusTwo = card("bot-plus2", "red", "draw2");
+    const canonical = table({
+      count: 2,
+      color: "red",
+      rules: { stacking: false },
+      humanHand: [card("h-1", "blue", "number", 2)],
+      botHand: [plusTwo, card("b-2", "green", "number", 4)],
+      drawPile: [card("d-1", "yellow", "number", 8), card("d-2", "red", "number", 9)],
+    });
+    canonical.turnIndex = 1;
+    const humanViewBefore = playerGameView(canonical, "human", false, false);
+    const afterPenalty = playCard(canonical, plusTwo.id, undefined, "bot").state!;
+
+    const broadcast = buildRoomActionBroadcast({
+      roomId: "room-1",
+      sessionId: "sess-1",
+      version: 2,
+      turnStartedAt: "2026-12-04T10:00:00.000Z",
+      actorId: "bot",
+      action: "play",
+      beforeHistoryLength: canonical.playedHistory.length,
+      nextState: afterPenalty,
+    });
+
+    const applied = applyRoomBroadcastToState(humanViewBefore, "human", broadcast, 1, false, false);
+    expect(applied.needsPrivateSync).toBe(true);
+    expect(applied.addedCardsPlayerIds).toEqual(["human"]);
+    const humanAfter = applied.state.players.find((player) => player.id === "human");
+    expect(humanAfter?.hand.slice(0, humanViewBefore.players[0].hand.length).map((c) => c.id)).toEqual(
+      humanViewBefore.players[0].hand.map((c) => c.id),
+    );
+    expect(humanAfter?.hand.slice(humanViewBefore.players[0].hand.length).every((c) => c.id.startsWith("hidden-"))).toBe(true);
+    expect(
+      humanAfter?.hand
+        .filter((card) => card.id.startsWith("hidden-"))
+        .some((card) => canPlay(card, applied.state, "human")),
+    ).toBe(false);
+
+    // Version gap should also force private resync cleanly.
+    const gapped = applyRoomBroadcastToState(humanViewBefore, "human", { ...broadcast, version: 5 }, 1, false, false);
+    expect(gapped.needsPrivateSync).toBe(true);
+  });
+
+  it("never lets stale or duplicate same-session sync snapshots overwrite newer optimistic state", () => {
+    expect(
+      shouldApplySyncSnapshot({ isNewSession: false, incomingVersion: 0, currentVersion: 0, hasPendingMoves: false }),
+    ).toBe(false);
+    expect(
+      shouldApplySyncSnapshot({ isNewSession: false, incomingVersion: 0, currentVersion: 1, hasPendingMoves: false }),
+    ).toBe(false);
+    expect(
+      shouldApplySyncSnapshot({ isNewSession: false, incomingVersion: 2, currentVersion: 1, hasPendingMoves: true }),
+    ).toBe(false);
+    expect(
+      shouldApplySyncSnapshot({ isNewSession: false, incomingVersion: 2, currentVersion: 1, hasPendingMoves: false }),
+    ).toBe(true);
+    expect(
+      shouldApplySyncSnapshot({ isNewSession: true, incomingVersion: 0, currentVersion: 6, hasPendingMoves: false }),
+    ).toBe(true);
+    expect(
+      shouldApplySyncSnapshot({
+        isNewSession: false,
+        incomingVersion: 1,
+        currentVersion: 1,
+        hasPendingMoves: true,
+        rollback: true,
+      }),
+    ).toBe(true);
   });
 });

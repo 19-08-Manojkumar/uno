@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { isSessionAdmin } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
 import { playerGameView, publicGameView } from "../../../../lib/online-game";
+import { buildRoomActionBroadcast, publishRoomBroadcast } from "../../../../lib/realtime-broadcast";
 import {
   activePlayer,
   adminPickCard,
@@ -24,6 +25,7 @@ export const runtime = "nodejs";
 type ActionBody = {
   sessionId?: string;
   version?: number;
+  actionId?: string;
   action?: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout" | "admin_pick";
   cardId?: string;
   color?: Exclude<Color, "wild">;
@@ -43,7 +45,6 @@ export async function POST(request: NextRequest) {
   const { data: membership } = await authorized.admin.from("room_players")
     .select("player_id").eq("room_id", session.room_id).eq("player_id", authorized.user.id).maybeSingle();
   if (!membership) return jsonError("You are not a member of this room.", 403);
-  if (session.version !== body.version) return jsonError("The game has changed. Syncing the latest turn now.", 409);
 
   const { data: stored, error: stateError } = await authorized.admin.from("private_game_states")
     .select("state").eq("session_id", session.id).single();
@@ -51,6 +52,21 @@ export async function POST(request: NextRequest) {
   const current = stored.state as GameState;
   const playerId = authorized.user.id;
   const isAdmin = isSessionAdmin(request.headers.get("cookie"), playerId, current.adminPlayerIds);
+  const actionId = typeof body.actionId === "string" && body.actionId.trim() ? body.actionId.trim().slice(0, 80) : undefined;
+
+  if (actionId && current.recentActionIds?.some((entry) => entry.actionId === actionId && entry.actorId === playerId)) {
+    return Response.json({
+      sessionId: session.id,
+      version: session.version,
+      turnStartedAt: session.turn_started_at,
+      state: playerGameView(current, playerId, room?.team_mode === true, isAdmin),
+      deduplicated: true,
+      ...(isAdmin ? { adminAccess: true } : {}),
+    });
+  }
+
+  if (session.version !== body.version) return jsonError("The game has changed. Syncing the latest turn now.", 409);
+
   const active = activePlayer(current);
   let next: GameState = current;
 
@@ -120,6 +136,10 @@ export async function POST(request: NextRequest) {
   if (isAdmin && !(next.adminPlayerIds ?? []).includes(playerId)) {
     next = { ...next, adminPlayerIds: [...(next.adminPlayerIds ?? []), playerId] };
   }
+  if (actionId) {
+    const nextActionLog = [...(next.recentActionIds ?? []), { actionId, actorId: playerId, version: session.version + 1 }].slice(-24);
+    next = { ...next, recentActionIds: nextActionLog };
+  }
 
   const nextPublicState = publicGameView(next);
   const { data: saved, error: saveError } = await authorized.admin.rpc("commit_game_state", {
@@ -135,6 +155,19 @@ export async function POST(request: NextRequest) {
   });
   if (saveError || !saved) return jsonError(saveError?.message || "That move was already submitted. Syncing the table.", 409);
   const savedSession = (Array.isArray(saved) ? saved[0] : saved) as { id: string; version: number; turn_started_at: string };
+
+  const broadcast = buildRoomActionBroadcast({
+    roomId: session.room_id,
+    sessionId: session.id,
+    version: savedSession.version,
+    turnStartedAt: savedSession.turn_started_at,
+    actorId: playerId,
+    action: body.action,
+    actionId,
+    beforeHistoryLength: current.playedHistory.length,
+    nextState: next,
+  });
+  await publishRoomBroadcast(authorized.admin, session.room_id, "game_action", broadcast);
 
   return Response.json({
     sessionId: session.id,

@@ -78,6 +78,8 @@ export type GameState = {
   lastAction: string;
   /** Server-side list of players who unlocked stealth admin mode in this session; stripped from public/non-admin payloads. */
   adminPlayerIds?: string[];
+  /** Server-side recent actionId log for idempotent duplicate protection; stripped from client payloads. */
+  recentActionIds?: Array<{ actionId: string; actorId: string; version: number }>;
 };
 
 export type PlayValidation = { valid: boolean; error?: string; requiresColor?: boolean };
@@ -134,7 +136,7 @@ function activePlayerCount(state: GameState): number {
   return state.players.filter((player) => !player.eliminated).length;
 }
 
-function nextIndexFrom(state: GameState, fromIndex: number, steps = 1): number {
+export function nextIndexFrom(state: GameState, fromIndex: number, steps = 1): number {
   const count = state.players.length;
   if (count === 0) return 0;
   if (activePlayerCount(state) <= 1) return nextIndexFor(fromIndex, state.direction, count, steps);
@@ -243,6 +245,7 @@ function canStack(card: Card, state: GameState): boolean {
 }
 
 function canMatchCard(card: Card, state: GameState): boolean {
+  if (card.id.startsWith("hidden-")) return false;
   if (state.status !== "playing" || state.pendingColorSelection || !cardEnabled(card, state.rules)) return false;
   if (state.forcedCardId && card.id !== state.forcedCardId) return false;
   if (state.drawnCardId && card.id !== state.drawnCardId) return false;
@@ -307,6 +310,7 @@ function cloneState(state: GameState): GameState {
     playedHistory: [...state.playedHistory],
     pendingColorSelection: state.pendingColorSelection ? { ...state.pendingColorSelection } : undefined,
     adminPlayerIds: state.adminPlayerIds ? [...state.adminPlayerIds] : undefined,
+    recentActionIds: state.recentActionIds ? state.recentActionIds.map((entry) => ({ ...entry })) : undefined,
   };
 }
 
