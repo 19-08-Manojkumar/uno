@@ -67,8 +67,80 @@ export type RoomPlayersBroadcast = {
   actorId: string;
 };
 
+export type TableReactionKind = "emoji" | "sticker" | "text";
+
+/** Ephemeral card-safe emoji, sticker, or quick-chat broadcast over room:{roomId}. */
+export type TableReactionBroadcast = {
+  type: "table_reaction";
+  reactionId: string;
+  roomId: string;
+  actorId: string;
+  actorName: string;
+  actorAvatar: string;
+  targetId?: string;
+  targetName?: string;
+  kind: TableReactionKind;
+  content: string;
+  stickerId?: string;
+  createdAt: number;
+};
+
 export function roomChannelName(roomId: string): string {
   return `room:${roomId}`;
+}
+
+export function buildTableReactionBroadcast(params: {
+  roomId: string;
+  actorId: string;
+  actorName: string;
+  actorAvatar: string;
+  targetId?: string;
+  targetName?: string;
+  kind: TableReactionKind;
+  content: string;
+  stickerId?: string;
+  reactionId?: string;
+  createdAt?: number;
+}): TableReactionBroadcast {
+  const targetId = typeof params.targetId === "string" && params.targetId.trim()
+    ? params.targetId.trim().slice(0, 64)
+    : undefined;
+  const targetName = targetId && typeof params.targetName === "string" && params.targetName.trim()
+    ? params.targetName.trim().slice(0, 18)
+    : undefined;
+  return {
+    type: "table_reaction",
+    reactionId: params.reactionId ?? `rxn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    roomId: params.roomId,
+    actorId: params.actorId,
+    actorName: params.actorName.trim().slice(0, 18) || "Player",
+    actorAvatar: params.actorAvatar,
+    targetId,
+    targetName,
+    kind: params.kind,
+    content: params.content.trim().slice(0, 32),
+    stickerId: params.stickerId ? params.stickerId.slice(0, 24) : undefined,
+    createdAt: params.createdAt ?? Date.now(),
+  };
+}
+
+export function isTableReactionBroadcast(payload: unknown): payload is TableReactionBroadcast {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<TableReactionBroadcast>;
+  const validTargetId = candidate.targetId === undefined || (typeof candidate.targetId === "string" && candidate.targetId.length > 0 && candidate.targetId.length <= 64);
+  const validTargetName = candidate.targetName === undefined || typeof candidate.targetName === "string";
+  return (
+    candidate.type === "table_reaction" &&
+    typeof candidate.reactionId === "string" &&
+    typeof candidate.actorId === "string" &&
+    typeof candidate.actorName === "string" &&
+    typeof candidate.actorAvatar === "string" &&
+    typeof candidate.content === "string" &&
+    candidate.content.length > 0 &&
+    validTargetId &&
+    validTargetName &&
+    (candidate.kind === "emoji" || candidate.kind === "sticker" || candidate.kind === "text")
+  );
 }
 
 function summarizePlayers(players: GameState["players"]): BroadcastPlayerSummary[] {
@@ -147,43 +219,45 @@ export function buildRoomStartBroadcast(params: {
 
 /**
  * Publishes an authoritative server Broadcast to room:{roomId} over Supabase Realtime HTTP API
- * so Vercel serverless invocations push updates immediately without holding a persistent WebSocket.
+ * so serverless invocations push updates immediately without holding a persistent WebSocket.
  */
 export async function publishRoomBroadcast(
   admin: AuthorizedRequest["admin"],
   roomId: string,
-  eventName: "game_action" | "game_started" | "room_players",
-  payload: RoomActionBroadcast | RoomStartBroadcast | RoomPlayersBroadcast,
+  eventName: "game_action" | "game_started" | "room_players" | "table_reaction",
+  payload: RoomActionBroadcast | RoomStartBroadcast | RoomPlayersBroadcast | TableReactionBroadcast,
 ): Promise<void> {
   const topic = roomChannelName(roomId);
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const secretKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  // Prefer direct keep-alive batch REST in production so we avoid allocating/tearing down a channel object per move.
+  if (url && secretKey && !process.env.VITEST) {
+    try {
+      const response = await fetch(`${url.replace(/\/+$/, "")}/realtime/v1/api/broadcast`, {
+        method: "POST",
+        headers: {
+          apikey: secretKey,
+          Authorization: `Bearer ${secretKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messages: [{ topic, event: eventName, payload }],
+        }),
+      });
+      if (response.ok) return;
+    } catch {
+      // Fall through cleanly to SDK httpSend fallback.
+    }
+  }
+
   const channel = admin.channel(topic);
   try {
     const result = await channel.httpSend(eventName, payload);
     if (result.success) return;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    if (!message.includes("404")) return;
-  } finally {
-    await admin.removeChannel(channel).catch(() => {});
-  }
-
-  // Fallback for Realtime servers prior to v2.97.0 where per-event httpSend returns 404.
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const secretKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !secretKey) return;
-  try {
-    await fetch(`${url.replace(/\/+$/, "")}/realtime/v1/api/broadcast`, {
-      method: "POST",
-      headers: {
-        apikey: secretKey,
-        Authorization: `Bearer ${secretKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messages: [{ topic, event: eventName, payload }],
-      }),
-    });
   } catch {
     // Non-fatal: canonical database state & postgres_changes remain active as fallback.
+  } finally {
+    await admin.removeChannel(channel).catch(() => {});
   }
 }

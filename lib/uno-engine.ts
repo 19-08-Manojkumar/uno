@@ -40,6 +40,8 @@ export const DEFAULT_RULES: HouseRules = {
 };
 
 export const MERCY_HAND_LIMIT = 24;
+export const MIN_PLAYERS = 2;
+export const MAX_PLAYERS = 25;
 
 export type Card = { id: string; color: Color; kind: CardKind; value: number | null };
 export type UnoPlayer = {
@@ -87,26 +89,27 @@ export type PlayValidation = { valid: boolean; error?: string; requiresColor?: b
 const COLORS: Exclude<Color, "wild">[] = ["red", "blue", "green", "yellow"];
 const PENALTY_KINDS: CardKind[] = ["draw2", "draw4", "wild4", "draw6", "draw10", "drawPile"];
 
-export function makeDeck(rules: HouseRules = DEFAULT_RULES): Card[] {
+function buildSingleDeck(rules: HouseRules = DEFAULT_RULES, deckCopyIndex = 0): Card[] {
+  const suffix = deckCopyIndex === 0 ? "" : `-d${deckCopyIndex + 1}`;
   const cards: Card[] = [];
   COLORS.forEach((color) => {
-    cards.push({ id: `${color}-0`, color, kind: "number", value: 0 });
+    cards.push({ id: `${color}-0${suffix}`, color, kind: "number", value: 0 });
     for (let n = 1; n <= 9; n++) {
-      cards.push({ id: `${color}-${n}-a`, color, kind: "number", value: n });
-      cards.push({ id: `${color}-${n}-b`, color, kind: "number", value: n });
+      cards.push({ id: `${color}-${n}-a${suffix}`, color, kind: "number", value: n });
+      cards.push({ id: `${color}-${n}-b${suffix}`, color, kind: "number", value: n });
     }
-    ( ["skip", "reverse", "draw2"] as const).forEach((kind) => {
-      cards.push({ id: `${color}-${kind}-a`, color, kind, value: null });
-      cards.push({ id: `${color}-${kind}-b`, color, kind, value: null });
+    (["skip", "reverse", "draw2"] as const).forEach((kind) => {
+      cards.push({ id: `${color}-${kind}-a${suffix}`, color, kind, value: null });
+      cards.push({ id: `${color}-${kind}-b${suffix}`, color, kind, value: null });
     });
     // One fixed-color +4 per color. Unlike Wild +4, these keep their color.
-    cards.push({ id: `${color}-draw4`, color, kind: "draw4", value: null });
-    if (rules.skipAll) cards.push({ id: `${color}-skipAll`, color, kind: "skipAll", value: null });
-    if (rules.drawAll) cards.push({ id: `${color}-drawAll`, color, kind: "drawAll", value: null });
+    cards.push({ id: `${color}-draw4${suffix}`, color, kind: "draw4", value: null });
+    if (rules.skipAll) cards.push({ id: `${color}-skipAll${suffix}`, color, kind: "skipAll", value: null });
+    if (rules.drawAll) cards.push({ id: `${color}-drawAll${suffix}`, color, kind: "drawAll", value: null });
   });
   for (let i = 0; i < 4; i++) {
-    cards.push({ id: `wild-${i}`, color: "wild", kind: "wild", value: null });
-    cards.push({ id: `wild4-${i}`, color: "wild", kind: "wild4", value: null });
+    cards.push({ id: `wild-${i}${suffix}`, color: "wild", kind: "wild", value: null });
+    cards.push({ id: `wild4-${i}${suffix}`, color: "wild", kind: "wild4", value: null });
   }
   const optionalWildCards: Array<[keyof HouseRules, CardKind]> = [
     ["draw6", "draw6"],
@@ -115,8 +118,17 @@ export function makeDeck(rules: HouseRules = DEFAULT_RULES): Card[] {
   ];
   optionalWildCards.forEach(([rule, kind]) => {
     if (!rules[rule]) return;
-    for (let i = 0; i < 4; i++) cards.push({ id: `${kind}-${i}`, color: "wild", kind, value: null });
+    for (let i = 0; i < 4; i++) cards.push({ id: `${kind}-${i}${suffix}`, color: "wild", kind, value: null });
   });
+  return cards;
+}
+
+export function makeDeck(rules: HouseRules = DEFAULT_RULES, copies = 1): Card[] {
+  const deckCount = Math.max(1, Math.floor(copies));
+  const cards: Card[] = [];
+  for (let copyIndex = 0; copyIndex < deckCount; copyIndex++) {
+    cards.push(...buildSingleDeck(rules, copyIndex));
+  }
   return cards;
 }
 
@@ -157,9 +169,14 @@ export function startGame(
   startingCards = 7,
   roomRules: HouseRules = DEFAULT_RULES,
 ): GameState {
-  if (players.length < 2) throw new Error("A game needs at least two players.");
+  if (players.length < MIN_PLAYERS) throw new Error("A game needs at least two players.");
+  if (players.length > MAX_PLAYERS) throw new Error(`A room supports at most ${MAX_PLAYERS} players.`);
   const rules = { ...DEFAULT_RULES, ...roomRules };
-  let deck = shuffle(makeDeck(rules));
+  const handSize = Math.max(0, Math.min(Math.floor(startingCards), 20));
+  const singleDeckLength = Math.max(1, buildSingleDeck(rules, 0).length);
+  // Scale multi-deck copies automatically so up to 25 players can be dealt full hands plus draw headroom.
+  const deckCopies = Math.max(1, Math.ceil((players.length * handSize + 44) / singleDeckLength));
+  let deck = shuffle(makeDeck(rules, deckCopies));
   const fullPlayers: UnoPlayer[] = players.map((player) => ({
     ...player,
     hand: [],
@@ -168,7 +185,6 @@ export function startGame(
     eliminated: false,
     placement: undefined,
   }));
-  const handSize = Math.max(0, Math.min(Math.floor(startingCards), 20));
   for (let cardIndex = 0; cardIndex < handSize; cardIndex++) {
     fullPlayers.forEach((player) => {
       const card = deck.pop();
@@ -212,6 +228,87 @@ export function startGame(
     state.lastAction = `${players[0].name} draws ${first.kind === "draw2" ? 2 : 4} to start and loses the turn.`;
   }
   return state;
+}
+
+export type RotationEntry = {
+  player: UnoPlayer;
+  seatIndex: number;
+  isCurrent: boolean;
+  isNext: boolean;
+  isPrevious: boolean;
+  isSelf: boolean;
+};
+
+export type RotationInfo = {
+  direction: 1 | -1;
+  activeCount: number;
+  activeIndex: number;
+  nextIndex: number;
+  previousIndex: number;
+  activePlayer?: UnoPlayer;
+  nextPlayer?: UnoPlayer;
+  previousPlayer?: UnoPlayer;
+  entries: RotationEntry[];
+};
+
+/** Computes exact seat rotation state, skipping eliminated players cleanly in the active direction. */
+export function getRotationInfo(state: GameState, viewerId?: string): RotationInfo {
+  const count = state.players.length;
+  if (count === 0) {
+    return {
+      direction: state.direction,
+      activeCount: 0,
+      activeIndex: 0,
+      nextIndex: 0,
+      previousIndex: 0,
+      entries: [],
+    };
+  }
+  const activeCount = activePlayerCount(state);
+  const activeIndex = Math.max(0, Math.min(count - 1, state.turnIndex));
+  const canAdvance = state.status === "playing" && activeCount > 1;
+  const nextIndex = canAdvance ? nextIndexFrom(state, activeIndex, 1) : -1;
+  let previousIndex = -1;
+  if (canAdvance) {
+    for (let step = 1; step <= count; step++) {
+      const candidate = nextIndexFor(activeIndex, (state.direction * -1) as 1 | -1, count, step);
+      if (candidate !== activeIndex && !state.players[candidate]?.eliminated) {
+        previousIndex = candidate;
+        break;
+      }
+    }
+  }
+  const startOffset = (() => {
+    if (!viewerId) return 0;
+    const idx = state.players.findIndex((player) => player.id === viewerId);
+    return idx >= 0 ? idx : 0;
+  })();
+
+  const entries: RotationEntry[] = [];
+  for (let offset = 0; offset < count; offset++) {
+    const seatIndex = (startOffset + offset) % count;
+    const player = state.players[seatIndex];
+    entries.push({
+      player,
+      seatIndex,
+      isCurrent: seatIndex === activeIndex && state.status === "playing" && !player.eliminated,
+      isNext: seatIndex === nextIndex,
+      isPrevious: seatIndex === previousIndex && previousIndex !== nextIndex,
+      isSelf: viewerId ? player.id === viewerId : false,
+    });
+  }
+
+  return {
+    direction: state.direction,
+    activeCount,
+    activeIndex,
+    nextIndex,
+    previousIndex,
+    activePlayer: state.players[activeIndex],
+    nextPlayer: nextIndex >= 0 ? state.players[nextIndex] : undefined,
+    previousPlayer: previousIndex >= 0 ? state.players[previousIndex] : undefined,
+    entries,
+  };
 }
 
 export function activePlayer(state: GameState): UnoPlayer {

@@ -1,18 +1,36 @@
 ﻿"use client";
 
-import { type CSSProperties, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type FormEvent, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "framer-motion";
-import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, Loader2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Sparkles, Timer, Trophy, Users, Volume2, X, Zap } from "lucide-react";
-import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, HouseRules, MERCY_HAND_LIMIT, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
-import { applyRoomBroadcastToState, predictOptimisticAction, shouldApplySyncSnapshot, type ClientGameAction } from "../lib/optimistic-uno";
-import { roomChannelName, type RoomActionBroadcast } from "../lib/realtime-broadcast";
+import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, Loader2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Shuffle, Sparkles, Timer, Trophy, Users, Volume2, WifiOff, X, Zap } from "lucide-react";
+import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, getRotationInfo, HouseRules, MAX_PLAYERS, MERCY_HAND_LIMIT, MIN_PLAYERS, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
+import { extractOnlineErrorMessage, isLargeTableMode } from "../lib/online-game";
+import { applyOnlinePresenceToPlayers, applyRoomBroadcastToState, classifyBroadcastEvent, predictOptimisticAction, shouldApplySyncSnapshot, type ClientGameAction } from "../lib/optimistic-uno";
+import { generateRandomProfile, LEGACY_MOJIBAKE_AVATARS, normalizePlayerAvatar, PLAYER_AVATARS, resolveStoredProfile, type PlayerProfile } from "../lib/player-profile";
+import { buildTableReactionBroadcast, isTableReactionBroadcast, roomChannelName, type RoomActionBroadcast, type TableReactionBroadcast, type TableReactionKind } from "../lib/realtime-broadcast";
+import { findTableSticker, PROFILE_QUICK_TEXTS, TABLE_QUICK_EMOJIS, TABLE_QUICK_PHRASES, TABLE_STICKERS } from "../lib/table-reactions";
 import { supabase } from "../lib/supabase";
+import { VoiceSessionController, createVoiceSnapshot, type VoiceControlEvent, type VoiceSnapshot } from "../lib/voice-chat";
+import { LargeTableRoster } from "../components/LargeTableRoster";
+import { VoiceControlBar } from "../components/VoiceControlBar";
 
 type View = "home" | "create" | "join" | "lobby" | "game";
-type Profile = { id: string; name: string; avatar: string };
+type Profile = PlayerProfile;
 type RoomPlayer = Profile & { ready: boolean; host?: boolean; connected?: boolean };
 type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number };
 type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState; adminAccess?: boolean };
+
+function recordTelemetryEvent(event: string, detail: Record<string, unknown>) {
+  if (typeof window === "undefined") return;
+  const host = window as Window & {
+    __unoTelemetry?: Array<{ event: string; at: number } & Record<string, unknown>>;
+  };
+  if (!host.__unoTelemetry) host.__unoTelemetry = [];
+  host.__unoTelemetry.push({ event, at: Date.now(), ...detail });
+  if (host.__unoTelemetry.length > 60) {
+    host.__unoTelemetry.splice(0, host.__unoTelemetry.length - 60);
+  }
+}
 
 function createActionId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -66,7 +84,11 @@ async function ensureOnlineProfile(profile: Profile): Promise<Profile> {
   }
   if (!session?.user) throw new Error("Supabase could not create a guest player session.");
   const cleanedName = profile.name.trim();
-  const identity = { ...profile, id: session.user.id, name: cleanedName.length >= 2 ? cleanedName.slice(0, 18) : "Player One" };
+  const identity = {
+    ...profile,
+    id: session.user.id,
+    name: cleanedName.length >= 2 ? cleanedName.slice(0, 18) : generateRandomProfile({ existingId: session.user.id, excludeAvatar: profile.avatar }).name,
+  };
   const { error } = await supabase.from("player_profiles").upsert({
     id: identity.id,
     username: identity.name,
@@ -139,36 +161,22 @@ async function fetchRoomPlayers(roomId: string, hostId: string): Promise<RoomPla
   });
 }
 
-const avatars = ["\u{1F98A}", "\u{1F984}", "\u{1F43C}", "\u{1F438}", "\u{1F42F}", "\u{1F419}", "\u{1F989}", "\u{1F432}"];
-const migratedAvatars: Record<string, string> = {
-  "\u00f0\u0178\u00a6\u0160": avatars[0],
-  "\u00f0\u0178\u00a6\u201e": avatars[1],
-  "\u00f0\u0178\u0090\u00bc": avatars[2],
-  "\u00f0\u0178\u0090\u00b8": avatars[3],
-  "\u00f0\u0178\u0090\u00af": avatars[4],
-  "\u00f0\u0178\u0090\u2122": avatars[5],
-  "\u00f0\u0178\u00a6\u2030": avatars[6],
-  "\u00f0\u0178\u0090\u00b2": avatars[7],
-};
+const avatars = [...PLAYER_AVATARS];
+const migratedAvatars: Record<string, string> = LEGACY_MOJIBAKE_AVATARS;
 const colors: { key: Exclude<Color, "wild">; label: string }[] = [
   { key: "red", label: "Red" }, { key: "blue", label: "Blue" }, { key: "green", label: "Green" }, { key: "yellow", label: "Yellow" },
 ];
 const TURN_TIMEOUT_MS = 12000;
 
 function normalizeAvatar(avatar: unknown): string {
-  if (typeof avatar !== "string") return avatars[0];
-  return migratedAvatars[avatar] ?? (avatars.includes(avatar) ? avatar : avatars[0]);
+  return normalizePlayerAvatar(avatar, avatars[0]);
 }
 
 function initialProfile(): Profile {
-  if (typeof window !== "undefined") {
-    const stored = localStorage.getItem("uno-arena-profile");
-    if (stored) {
-      const profile: Profile = JSON.parse(stored);
-      return { ...profile, avatar: normalizeAvatar(profile.avatar) };
-    }
+  if (typeof window === "undefined") {
+    return { id: "guest", name: "Player One", avatar: avatars[0], customSaved: false };
   }
-  return { id: crypto.randomUUID(), name: "Player One", avatar: avatars[0] };
+  return resolveStoredProfile(localStorage.getItem("uno-arena-profile"));
 }
 
 function cardGlyph(card: Card): string | number {
@@ -714,8 +722,8 @@ type SeatedOpponent = { player: UnoPlayer; seat: 1 | 2 | 3 };
 function getOpponentSeats(players: UnoPlayer[], profileId: string): SeatedOpponent[] {
   const playerCount = players.length;
   const localIndex = players.findIndex((player) => player.id === profileId);
-  if (localIndex < 0) throw new Error("The local player is missing from the game.");
-  if (playerCount < 2 || playerCount > 4) throw new Error(`Cannot seat a ${playerCount}-player game.`);
+  if (localIndex < 0) return [];
+  if (playerCount < 2 || playerCount > 4) return [];
 
   // Clockwise from the local seat: left (2), opposite (1), then right (3).
   return players.flatMap((player, index) => {
@@ -778,6 +786,9 @@ function PlayerPill({
   eliminated = false,
   placement,
   peekActive = false,
+  topReaction = null,
+  pickerOpen = false,
+  hintTitle,
   onClick,
   className = "",
 }: {
@@ -792,15 +803,21 @@ function PlayerPill({
   eliminated?: boolean;
   placement?: number;
   peekActive?: boolean;
+  topReaction?: TableReactionBroadcast | null;
+  pickerOpen?: boolean;
+  hintTitle?: string;
   onClick?: () => void;
   className?: string;
 }) {
+  const topSticker = topReaction?.kind === "sticker" ? findTableSticker(topReaction.stickerId) : undefined;
   return (
     <div
-      className={`game-player-pill ${active && !eliminated ? "active" : ""} ${eliminated ? "eliminated" : ""} ${onClick ? "peek-clickable" : ""} ${peekActive ? "peek-active" : ""} ${className}`}
+      className={`game-player-pill ${active && !eliminated ? "active" : ""} ${eliminated ? "eliminated" : ""} ${onClick ? "peek-clickable profile-clickable" : ""} ${peekActive ? "peek-active" : ""} ${pickerOpen ? "picker-open" : ""} ${topReaction ? "has-top-reaction" : ""} ${className}`}
       onClick={onClick}
       role={onClick ? "button" : undefined}
       tabIndex={onClick ? 0 : undefined}
+      aria-expanded={onClick && pickerOpen ? true : undefined}
+      aria-label={onClick ? (hintTitle ?? `Send emoji or text to ${profile.name}`) : undefined}
       onKeyDown={onClick ? (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -808,14 +825,43 @@ function PlayerPill({
         }
       } : undefined}
       title={
-        eliminated
+        hintTitle ??
+        (eliminated
           ? `${profile.name} (Out · #${placement ?? "Last"})`
           : count !== undefined
             ? `${profile.name} (${count} cards)`
-            : profile.name
+            : profile.name)
       }
     >
       <div className="game-avatar-shell">
+        <AnimatePresence>
+          {topReaction && (
+            <motion.div
+              key={topReaction.reactionId}
+              className={`profile-top-reaction kind-${topReaction.kind}`}
+              initial={{ opacity: 0, scale: 0.55, x: "-50%", y: 10 }}
+              animate={{ opacity: 1, scale: [0.55, 1.12, 1], x: "-50%", y: 0 }}
+              exit={{ opacity: 0, scale: 0.72, x: "-50%", y: -12 }}
+              transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+              role="status"
+              aria-label={`${topReaction.actorName} sent ${topReaction.content} to ${profile.name}`}
+            >
+              <span className="profile-top-reaction-from" title={`From ${topReaction.actorName}`}>
+                {topReaction.actorAvatar}
+              </span>
+              {topReaction.kind === "emoji" ? (
+                <span className="profile-top-reaction-emoji">{topReaction.content}</span>
+              ) : topReaction.kind === "sticker" ? (
+                <span className={`profile-top-reaction-sticker tone-${topSticker?.tone ?? "gold"}`}>
+                  <b>{topSticker?.badge ?? "\u2728"}</b>
+                  <span>{topReaction.content}</span>
+                </span>
+              ) : (
+                <span className="profile-top-reaction-text">{topReaction.content}</span>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
         {active && !eliminated && <TurnTimerFrame turnKey={turnKey} durationSec={turnDurationSec} />}
         <div className="game-avatar">{profile.avatar}</div>
         {saidUno && !eliminated && <span className="uno-shout-badge">UNO!</span>}
@@ -998,6 +1044,7 @@ export default function Home() {
     action: ClientGameAction;
     extra: { cardId?: string; color?: Exclude<Color, "wild"> };
     playedCard?: Card;
+    enqueuedAt?: number;
   };
 
   const viewRef = useRef(view);
@@ -1021,8 +1068,62 @@ export default function Home() {
   const inFlightActionRef = useRef<QueuedMove | null>(null);
   const syncInFlightRef = useRef<Promise<void> | null>(null);
   const animatedBroadcastDrawVersionRef = useRef(-1);
+  const pendingRecoveryVersionRef = useRef(0);
+  const [connectionState, setConnectionState] = useState<"online" | "reconnecting" | "offline">("online");
+  const [voiceSnapshot, setVoiceSnapshot] = useState<VoiceSnapshot>(() => createVoiceSnapshot());
+  const voiceControllerRef = useRef<VoiceSessionController | null>(null);
+  const voiceChannelRef = useRef<ReturnType<NonNullable<typeof supabase>["channel"]> | null>(null);
+  const roomChannelRef = useRef<ReturnType<NonNullable<typeof supabase>["channel"]> | null>(null);
+  const remoteAudioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const [tableReactions, setTableReactions] = useState<TableReactionBroadcast[]>([]);
+  const reactionTimersRef = useRef<Map<string, number>>(new Map());
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const lastReactionSentAtRef = useRef(0);
 
   const [drawPending, setDrawPending] = useState(false);
+
+  const clearTableReactions = useCallback(() => {
+    reactionTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    reactionTimersRef.current.clear();
+    seenReactionIdsRef.current.clear();
+    setTableReactions([]);
+  }, []);
+
+  const pushTableReaction = useCallback((reaction: TableReactionBroadcast) => {
+    if (seenReactionIdsRef.current.has(reaction.reactionId)) return;
+    seenReactionIdsRef.current.add(reaction.reactionId);
+    if (seenReactionIdsRef.current.size > 64) {
+      const oldest = seenReactionIdsRef.current.values().next().value;
+      if (oldest) seenReactionIdsRef.current.delete(oldest);
+    }
+    setTableReactions((prev) => {
+      if (prev.some((item) => item.reactionId === reaction.reactionId)) return prev;
+      const next = [...prev, reaction];
+      if (next.length > 6) {
+        const dropped = next.shift();
+        if (dropped) {
+          const oldTimer = reactionTimersRef.current.get(dropped.reactionId);
+          if (oldTimer) window.clearTimeout(oldTimer);
+          reactionTimersRef.current.delete(dropped.reactionId);
+        }
+      }
+      return next;
+    });
+    if (typeof window !== "undefined") {
+      const existing = reactionTimersRef.current.get(reaction.reactionId);
+      if (existing) window.clearTimeout(existing);
+      const timer = window.setTimeout(() => {
+        reactionTimersRef.current.delete(reaction.reactionId);
+        setTableReactions((prev) => prev.filter((item) => item.reactionId !== reaction.reactionId));
+      }, 3400);
+      reactionTimersRef.current.set(reaction.reactionId, timer);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    reactionTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    reactionTimersRef.current.clear();
+  }, []);
 
   const commitGame = (next: GameState) => {
     gameRef.current = next;
@@ -1037,6 +1138,9 @@ export default function Home() {
     syncInFlightRef.current = null;
     sessionVersionRef.current = 0;
     animatedBroadcastDrawVersionRef.current = -1;
+    pendingRecoveryVersionRef.current = 0;
+    clearTableReactions();
+    setConnectionState("online");
     setPendingActionCount(0);
     setDrawPending(false);
     setSessionId(null);
@@ -1132,6 +1236,7 @@ export default function Home() {
     let active = true;
     let reconnectTimer: number | null = null;
     let reconnectAttempts = 0;
+    let presenceSyncedOnce = false;
 
     const refreshPlayers = async () => {
       if (!active || !roomIdRef.current) return;
@@ -1147,7 +1252,12 @@ export default function Home() {
 
     const topic = roomChannelName(roomId);
     const channel = supabase
-      .channel(topic, { config: { broadcast: { self: false } } })
+      .channel(topic, {
+        config: {
+          broadcast: { self: false },
+          presence: { key: profileRef.current.id },
+        },
+      })
       .on("broadcast", { event: "room_players" }, () => {
         if (active) void refreshPlayers();
       })
@@ -1159,6 +1269,25 @@ export default function Home() {
       })
       .on("broadcast", { event: "game_action" }, ({ payload }) => {
         if (active && payload) handleBroadcastAction(payload as RoomActionBroadcast);
+      })
+      .on("broadcast", { event: "table_reaction" }, ({ payload }) => {
+        if (active && isTableReactionBroadcast(payload)) pushTableReaction(payload);
+      })
+      .on("presence", { event: "sync" }, () => {
+        if (!active || !presenceSyncedOnce) return;
+        const raw = channel.presenceState<Record<string, unknown>>();
+        const onlineSet = new Set<string>(Object.keys(raw));
+        onlineSet.add(profileRef.current.id);
+        setPlayers((prev) => applyOnlinePresenceToPlayers(prev, onlineSet));
+        const currentGame = gameRef.current;
+        if (currentGame) {
+          const nextPlayers = applyOnlinePresenceToPlayers(currentGame.players, onlineSet);
+          if (nextPlayers !== currentGame.players) {
+            const nextState = { ...currentGame, players: nextPlayers };
+            gameRef.current = nextState;
+            setGame(nextState);
+          }
+        }
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "room_players", filter: "room_id=eq." + roomId }, () => {
         if (active) void refreshPlayers();
@@ -1173,12 +1302,21 @@ export default function Home() {
         const changed = payload.new as { id?: string; version?: number };
         if (!active || changed.id !== sessionIdRef.current || typeof changed.version !== "number") return;
         if (changed.version <= sessionVersionRef.current) return;
-        void syncOnlineGame();
+        pendingRecoveryVersionRef.current = Math.max(pendingRecoveryVersionRef.current, changed.version);
+        void syncOnlineGame({ recovery: changed.version });
       })
       .subscribe((status) => {
         if (!active) return;
         if (status === "SUBSCRIBED") {
+          const wasReconnect = reconnectAttempts > 0;
           reconnectAttempts = 0;
+          setConnectionState(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "online");
+          if (wasReconnect) {
+            recordTelemetryEvent("realtime_reconnected", { roomId, view: viewRef.current });
+          }
+          void channel.track({ playerId: profileRef.current.id, name: profileRef.current.name, onlineAt: Date.now() }).then(() => {
+            presenceSyncedOnce = true;
+          }).catch(() => {});
           void refreshPlayers();
           if (viewRef.current === "lobby") {
             void channel.send({
@@ -1188,26 +1326,45 @@ export default function Home() {
             });
           }
           if (viewRef.current === "game" || sessionIdRef.current) {
-            void syncOnlineGame();
+            void syncOnlineGame({ recovery: Math.max(sessionVersionRef.current, pendingRecoveryVersionRef.current) });
           }
         } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          setConnectionState("reconnecting");
+          recordTelemetryEvent("realtime_disconnected", { roomId, status, attempt: reconnectAttempts });
           if (reconnectTimer) window.clearTimeout(reconnectTimer);
-          const delayMs = Math.min(5000, 1000 * Math.pow(1.6, reconnectAttempts));
+          const delayMs = Math.min(5000, 600 * Math.pow(1.6, reconnectAttempts));
           reconnectAttempts += 1;
           reconnectTimer = window.setTimeout(() => {
             if (!active) return;
             if (viewRef.current === "lobby") void refreshPlayers();
-            if (viewRef.current === "game" || sessionIdRef.current) void syncOnlineGame();
+            if (viewRef.current === "game" || sessionIdRef.current) {
+              void syncOnlineGame({ recovery: Math.max(sessionVersionRef.current, pendingRecoveryVersionRef.current) });
+            }
             channel.subscribe();
           }, delayMs);
         }
       });
+    roomChannelRef.current = channel;
+
+    const handleOffline = () => {
+      if (!active) return;
+      setConnectionState("offline");
+      recordTelemetryEvent("network_offline", { roomId });
+    };
 
     const handleRecover = () => {
       if (!active || document.visibilityState === "hidden") return;
+      setConnectionState(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "online");
+      recordTelemetryEvent("session_resumed", { roomId, view: viewRef.current });
       if (viewRef.current === "lobby") void refreshPlayers();
-      if (viewRef.current === "game" || sessionIdRef.current) void syncOnlineGame();
+      if (viewRef.current === "game" || sessionIdRef.current) {
+        void syncOnlineGame({ recovery: Math.max(sessionVersionRef.current, pendingRecoveryVersionRef.current) });
+      }
+      if (voiceControllerRef.current?.getSnapshot().joined) {
+        void voiceControllerRef.current.reconnect();
+      }
     };
+    window.addEventListener("offline", handleOffline);
     window.addEventListener("online", handleRecover);
     document.addEventListener("visibilitychange", handleRecover);
 
@@ -1217,9 +1374,99 @@ export default function Home() {
     return () => {
       active = false;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      window.removeEventListener("offline", handleOffline);
       window.removeEventListener("online", handleRecover);
       document.removeEventListener("visibilitychange", handleRecover);
+      if (roomChannelRef.current === channel) roomChannelRef.current = null;
       void supabase?.removeChannel(channel);
+    };
+  }, [roomId, view === "lobby" || view === "game"]);
+
+  // Optional SFU-backed WebRTC voice controller & separate control channel (zero audio data over Supabase).
+  useEffect(() => {
+    if (!roomId || (view !== "lobby" && view !== "game")) {
+      void voiceControllerRef.current?.leave();
+      voiceControllerRef.current = null;
+      setVoiceSnapshot(createVoiceSnapshot());
+      if (voiceChannelRef.current && supabase) {
+        void supabase.removeChannel(voiceChannelRef.current);
+        voiceChannelRef.current = null;
+      }
+      remoteAudioElsRef.current.forEach((audio) => {
+        audio.pause();
+        audio.srcObject = null;
+      });
+      remoteAudioElsRef.current.clear();
+      return;
+    }
+
+    let active = true;
+    const voiceChannel = supabase
+      ? supabase
+          .channel(`voice:${roomId}`, { config: { broadcast: { self: false } } })
+          .on("broadcast", { event: "voice_control" }, ({ payload }) => {
+            if (active && payload) voiceControllerRef.current?.applyRemoteControlEvent(payload as VoiceControlEvent);
+          })
+          .subscribe()
+      : null;
+    voiceChannelRef.current = voiceChannel;
+
+    const controller = new VoiceSessionController({
+      fetchToken: async (targetRoomId) => {
+        if (!supabase) {
+          return { enabled: false, reason: "Voice chat requires an online room connection." };
+        }
+        return onlineRequest("/api/voice/token", {
+          roomId: targetRoomId,
+          playerName: profileRef.current.name,
+        });
+      },
+      emitControl: (event) => {
+        if (!voiceChannelRef.current) return;
+        void voiceChannelRef.current.send({
+          type: "broadcast",
+          event: "voice_control",
+          payload: event,
+        });
+      },
+      onRemoteTrack: (remotePlayerId, stream) => {
+        if (typeof document === "undefined") return;
+        let audio = remoteAudioElsRef.current.get(remotePlayerId);
+        if (!audio) {
+          audio = document.createElement("audio");
+          audio.autoplay = true;
+          remoteAudioElsRef.current.set(remotePlayerId, audio);
+        }
+        audio.srcObject = stream;
+        void audio.play().catch(() => {});
+      },
+      onRemoteTrackEnded: (remotePlayerId) => {
+        const audio = remoteAudioElsRef.current.get(remotePlayerId);
+        if (audio) {
+          audio.pause();
+          audio.srcObject = null;
+          remoteAudioElsRef.current.delete(remotePlayerId);
+        }
+      },
+    });
+    voiceControllerRef.current = controller;
+    const unsubscribe = controller.subscribe((snap) => {
+      if (active) setVoiceSnapshot(snap);
+    });
+    void controller.checkAvailability(roomId);
+
+    return () => {
+      active = false;
+      unsubscribe();
+      void controller.leave();
+      if (voiceControllerRef.current === controller) voiceControllerRef.current = null;
+      if (voiceChannel && supabase) void supabase.removeChannel(voiceChannel);
+      if (voiceChannelRef.current === voiceChannel) voiceChannelRef.current = null;
+      remoteAudioElsRef.current.forEach((audio) => {
+        audio.pause();
+        audio.srcObject = null;
+      });
+      remoteAudioElsRef.current.clear();
     };
   }, [roomId, view === "lobby" || view === "game"]);
   useEffect(() => { if (profileReady) localStorage.setItem("uno-arena-profile", JSON.stringify(profile)); }, [profile, profileReady]);
@@ -1228,9 +1475,60 @@ export default function Home() {
   useEffect(() => { if (typeof window !== "undefined") window.scrollTo(0, 0); }, [view]);
 
   const saveProfile = () => {
-    const name = draftName.trim() || "Player One";
-    setProfile({ ...profile, name, avatar: selectedAvatar });
+    const trimmed = draftName.trim();
+    const name = trimmed.length >= 2
+      ? trimmed.slice(0, 18)
+      : generateRandomProfile({ existingId: profile.id, excludeAvatar: selectedAvatar }).name;
+    setDraftName(name);
+    setProfile({ ...profile, name, avatar: selectedAvatar, customSaved: true });
     setNotice(`Welcome to the arena, ${name}.`);
+  };
+
+  const randomizeProfile = () => {
+    const rolled = generateRandomProfile({
+      existingId: profile.id,
+      excludeName: draftName,
+      excludeAvatar: selectedAvatar,
+    });
+    setDraftName(rolled.name);
+    setSelectedAvatar(rolled.avatar);
+    setProfile(rolled);
+  };
+
+  const handleSendReaction = (
+    kind: TableReactionKind,
+    content: string,
+    stickerId?: string,
+    target?: { id: string; name: string },
+  ) => {
+    const now = Date.now();
+    if (now - lastReactionSentAtRef.current < 320) return;
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    lastReactionSentAtRef.current = now;
+    const payload = buildTableReactionBroadcast({
+      roomId: roomIdRef.current ?? (room || "local"),
+      actorId: profileRef.current.id,
+      actorName: profileRef.current.name,
+      actorAvatar: profileRef.current.avatar,
+      targetId: target?.id,
+      targetName: target?.name,
+      kind,
+      content: trimmed,
+      stickerId,
+      createdAt: now,
+    });
+    pushTableReaction(payload);
+    if (roomChannelRef.current && roomIdRef.current) {
+      void roomChannelRef.current.send({
+        type: "broadcast",
+        event: "table_reaction",
+        payload,
+      });
+    }
+    if (roomIdRef.current && supabase) {
+      void onlineRequest<{ ok: boolean }>("/api/game/reaction", payload).catch(() => {});
+    }
   };
 
   const createRoom = () => {
@@ -1241,7 +1539,7 @@ export default function Home() {
       setSessionId(null);
       setRoom(roomCode());
       setPlayers(
-        practicePlayers.slice(0, Math.min(maxPlayers, 4)).map((player, index) => ({
+        practicePlayers.slice(0, Math.min(Math.max(MIN_PLAYERS, maxPlayers), MAX_PLAYERS)).map((player, index) => ({
           ...player,
           ready: true,
           host: index === 0,
@@ -1285,7 +1583,7 @@ export default function Home() {
         setPlayers(roomPlayers);
         setView("lobby");
       } catch (error) {
-        setNotice(error instanceof Error ? error.message : "Could not create the room.");
+        setNotice(extractOnlineErrorMessage(error, "Could not create the room."));
       } finally {
         setCreatePending(false);
       }
@@ -1331,19 +1629,28 @@ export default function Home() {
         setPlayers(roomPlayers);
         setView("lobby");
       } catch (error) {
-        setNotice(error instanceof Error ? error.message : "Could not join that room.");
+        setNotice(extractOnlineErrorMessage(error, "Could not join that room."));
       } finally {
         setJoinPending(false);
       }
     })();
   };
 
-  const practicePlayers = useMemo((): Omit<UnoPlayer, "hand" | "saidUno">[] => [
-    { id: profile.id, name: profile.name, avatar: profile.avatar },
-    { id: "nova", name: "Nova", avatar: avatars[1] },
-    { id: "pixel", name: "Pixel", avatar: avatars[2] },
-    { id: "rally", name: "Rally", avatar: avatars[7] },
-  ], [profile]);
+  const practicePlayers = useMemo((): Omit<UnoPlayer, "hand" | "saidUno">[] => {
+    const botNames = [
+      "Nova", "Pixel", "Rally", "Blaze", "Echo", "Orbit", "Spark", "Drift",
+      "Comet", "Blitz", "Prism", "Vortex", "Kite", "Jolt", "Turbo", "Flux",
+      "Pulse", "Nimbus", "Sable", "Zest", "Quill", "Cipher", "Vector", "Dash",
+    ];
+    return [
+      { id: profile.id, name: profile.name, avatar: profile.avatar },
+      ...botNames.map((name, idx) => ({
+        id: `bot-${idx + 1}`,
+        name,
+        avatar: avatars[(idx + 1) % avatars.length],
+      })),
+    ];
+  }, [profile]);
 
   const animateInitialDeal = (initial: GameState) => {
     const flights: CardFlight[] = [];
@@ -1403,7 +1710,7 @@ export default function Home() {
       })();
       return;
     }
-    const selectedPlayers = practicePlayers.slice(0, Math.min(maxPlayers, 4));
+    const selectedPlayers = practicePlayers.slice(0, Math.min(Math.max(MIN_PLAYERS, maxPlayers), MAX_PLAYERS));
     const roundPlayers = teamMode && selectedPlayers.length === 4
       ? selectedPlayers.slice(0, 1).concat(selectedPlayers.slice(2, 3), selectedPlayers.slice(1, 2), selectedPlayers.slice(3, 4))
       : selectedPlayers;
@@ -1413,16 +1720,17 @@ export default function Home() {
     setCardFlight(null);
     setDrawFlights([]);
     setRoundStartedAt(Date.now());
-    setDealPhase(true);
-    animateInitialDeal(initial);
-    window.setTimeout(() => setDealPhase(false), 1450);
+    const useQuickDeal = selectedPlayers.length > 4;
+    setDealPhase(!useQuickDeal);
+    if (!useQuickDeal) animateInitialDeal(initial);
+    window.setTimeout(() => setDealPhase(false), useQuickDeal ? 50 : 1200);
     setView("game");
   };
 
   const animateCard = (card: Card, kind: CardFlight["kind"], sourceId?: string) => {
     const flight = { card, id: ++flightIdRef.current, kind, sourceId };
     setCardFlight(flight);
-    const duration = kind === "win" ? 690 : 540;
+    const duration = kind === "win" ? 560 : 380;
     window.setTimeout(() => setCardFlight((current) => current?.id === flight.id ? null : current), duration);
   };
 
@@ -1525,17 +1833,19 @@ export default function Home() {
 
   const copy = async (value: string, label: string) => { await navigator.clipboard?.writeText(value); setCopied(label); setTimeout(() => setCopied(""), 1600); };
 
-  const syncOnlineGame = async (options: { force?: boolean; rollback?: boolean } = {}): Promise<void> => {
+  const syncOnlineGame = async (options: { force?: boolean; rollback?: boolean; recovery?: number } = {}): Promise<void> => {
     const activeRoomId = roomIdRef.current;
     if (!activeRoomId) return;
     if (syncInFlightRef.current && !options.rollback) return syncInFlightRef.current;
 
+    const syncStartedAt = performance.now();
     const task = (async () => {
       try {
         const result = await onlineRequest<OnlineSnapshot | { state: null }>("/api/game/state?roomId=" + encodeURIComponent(activeRoomId));
         if (!result.state) return;
         const snapshot = result as OnlineSnapshot;
         const isNewSession = snapshot.sessionId !== sessionIdRef.current;
+        const recoveryNeeded = Boolean(options.recovery || pendingRecoveryVersionRef.current > 0);
         if (
           !shouldApplySyncSnapshot({
             isNewSession,
@@ -1543,6 +1853,7 @@ export default function Home() {
             currentVersion: sessionVersionRef.current,
             hasPendingMoves: moveInFlightRef.current || moveQueueRef.current.length > 0,
             rollback: options.rollback,
+            needsRecovery: recoveryNeeded,
           })
         ) {
           return;
@@ -1556,6 +1867,7 @@ export default function Home() {
           sessionVersionRef.current = -1;
           animatedBroadcastDrawVersionRef.current = -1;
         }
+        pendingRecoveryVersionRef.current = 0;
 
         const prevGame = gameRef.current;
         confirmedSnapshotRef.current = snapshot;
@@ -1568,6 +1880,13 @@ export default function Home() {
         }
         gameRef.current = snapshot.state;
         setGame(snapshot.state);
+        if (recoveryNeeded || options.rollback) {
+          recordTelemetryEvent("state_resynced", {
+            version: snapshot.version,
+            roundTripMs: Math.round(performance.now() - syncStartedAt),
+            rollback: Boolean(options.rollback),
+          });
+        }
         if (isNewSession) {
           setSelectedCard(null);
           setRoundStartedAt(Date.now());
@@ -1598,7 +1917,15 @@ export default function Home() {
       void syncOnlineGame({ force: true });
       return;
     }
-    if (event.version <= sessionVersionRef.current) return;
+    const kind = classifyBroadcastEvent(sessionVersionRef.current, event.version);
+    if (kind === "duplicate") {
+      recordTelemetryEvent("broadcast_duplicate", { version: event.version, actorId: event.actorId });
+      return;
+    }
+    if (kind === "gap") {
+      recordTelemetryEvent("broadcast_gap", { expected: sessionVersionRef.current + 1, received: event.version });
+      pendingRecoveryVersionRef.current = Math.max(pendingRecoveryVersionRef.current, event.version);
+    }
     // Let our own pending local action settle its authoritative response cleanly without fighting Broadcast.
     if (moveInFlightRef.current || moveQueueRef.current.length > 0) return;
     const current = gameRef.current;
@@ -1626,14 +1953,17 @@ export default function Home() {
     }
     if (applied.addedCardsPlayerIds.length > 0) {
       animatedBroadcastDrawVersionRef.current = event.version;
-      animateAddedCards(current, applied.state, applied.newlyPlayedCards.length > 0 ? 180 : 0);
+      animateAddedCards(current, applied.state, applied.newlyPlayedCards.length > 0 ? 120 : 0);
     }
 
     gameRef.current = applied.state;
     setGame(applied.state);
 
     if (applied.needsPrivateSync) {
-      void syncOnlineGame();
+      if (applied.versionGap) {
+        pendingRecoveryVersionRef.current = Math.max(pendingRecoveryVersionRef.current, event.version);
+      }
+      void syncOnlineGame({ recovery: event.version });
     }
   };
 
@@ -1646,14 +1976,23 @@ export default function Home() {
         const activeSessionId = sessionIdRef.current;
         if (!activeSessionId) break;
         inFlightActionRef.current = nextItem;
+        const sentAt = performance.now();
 
         try {
-          const result = await onlineRequest<OnlineSnapshot>("/api/game/action", {
+          const result = await onlineRequest<OnlineSnapshot & { serverMs?: number; deduplicated?: boolean }>("/api/game/action", {
             sessionId: activeSessionId,
             version: sessionVersionRef.current,
             actionId: nextItem.actionId,
             action: nextItem.action,
             ...nextItem.extra,
+          });
+          const confirmMs = Math.round(performance.now() - sentAt);
+          recordTelemetryEvent("action_confirmed", {
+            action: nextItem.action,
+            version: result.version,
+            clientRttMs: confirmMs,
+            serverMs: result.serverMs ?? null,
+            totalMs: nextItem.enqueuedAt ? Math.round(performance.now() - nextItem.enqueuedAt) : confirmMs,
           });
 
           moveQueueRef.current.shift();
@@ -1662,6 +2001,7 @@ export default function Home() {
           if (nextItem.action === "draw") setDrawPending(false);
 
           sessionVersionRef.current = result.version;
+          pendingRecoveryVersionRef.current = 0;
           setSessionId(result.sessionId);
           setAdminAccess(Boolean(result.adminAccess));
           setServerTurnStartedAt(result.turnStartedAt);
@@ -1686,6 +2026,11 @@ export default function Home() {
           }
         } catch (error) {
           // Reject or conflict: abort remaining optimistic chain, roll back cleanly, and resync authoritative state.
+          recordTelemetryEvent("action_conflict", {
+            action: nextItem.action,
+            error: error instanceof Error ? error.message : "rejected",
+            clientRttMs: Math.round(performance.now() - sentAt),
+          });
           moveQueueRef.current = [];
           inFlightActionRef.current = null;
           setPendingActionCount(0);
@@ -1718,6 +2063,7 @@ export default function Home() {
     extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
     playedCard?: Card,
   ) => {
+    const tStart = performance.now();
     const current = gameRef.current;
     if (!current || !sessionIdRef.current) return;
 
@@ -1752,11 +2098,11 @@ export default function Home() {
     // Trigger visual state and card animations immediately without waiting for network round-trip.
     if (action === "play" && playedCard) {
       animateCard(playedCard, prediction.state.status === "won" ? "win" : "play", profile.id);
-      animateAddedCards(current, prediction.state, 180);
+      animateAddedCards(current, prediction.state, 120);
       setSelectedCard(prediction.state.pendingColorSelection?.playerId === profile.id ? playedCard : null);
     } else if (action === "choose_color") {
       setSelectedCard(null);
-      animateAddedCards(current, prediction.state, 80);
+      animateAddedCards(current, prediction.state, 60);
     } else if (action === "draw") {
       setDrawPending(true);
       if (prediction.state === current || prediction.state.players.some((p) => p.hand.some((c) => c.id.startsWith("hidden-")))) {
@@ -1773,11 +2119,15 @@ export default function Home() {
     }
     setServerTurnStartedAt(new Date().toISOString());
 
+    const optimisticMs = Number((performance.now() - tStart).toFixed(2));
+    recordTelemetryEvent("optimistic_applied", { action, optimisticMs });
+
     moveQueueRef.current.push({
       actionId: createActionId(),
       action,
       extra,
       playedCard,
+      enqueuedAt: tStart,
     });
     setPendingActionCount(moveQueueRef.current.length);
     void flushMoveQueue();
@@ -1956,7 +2306,25 @@ export default function Home() {
     }
   };
 
-  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} />;
+  const handleJoinVoice = () => {
+    if (!roomId || !voiceControllerRef.current) return;
+    void voiceControllerRef.current.join(roomId, profile.id, profile.name);
+  };
+  const handleLeaveVoice = () => {
+    void voiceControllerRef.current?.leave();
+  };
+  const handleToggleVoiceMute = () => {
+    void voiceControllerRef.current?.toggleMute();
+  };
+  const handleHostMuteAll = () => {
+    if (!roomHostId || profile.id !== roomHostId) return;
+    void voiceControllerRef.current?.hostMuteAll(profile.id);
+  };
+  const handleReconnectVoice = () => {
+    void voiceControllerRef.current?.reconnect();
+  };
+
+  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} connectionState={connectionState} voice={voiceSnapshot} onJoinVoice={handleJoinVoice} onLeaveVoice={handleLeaveVoice} onToggleVoiceMute={handleToggleVoiceMute} onHostMuteAll={handleHostMuteAll} onReconnectVoice={handleReconnectVoice} tableReactions={tableReactions} onSendReaction={handleSendReaction} />;
 
   return <main className={`shell ${view}-view`}>
     <div className="noise" />
@@ -1966,10 +2334,10 @@ export default function Home() {
       <span className="home-orb orb-c" />
     </div>
     <nav className="topbar"><Brand /><div className="nav-links"><button onClick={() => leaveToHome()}>Home</button><button onClick={() => { const el = document.getElementById("rules"); if (el) el.scrollIntoView({ behavior: "smooth" }); else setNotice("Match color, number, or symbol. Play Wilds to call colors, and hit UNO at 1 card!"); }}>How to play</button><button className="icon-button" onClick={() => setMuted(!muted)} aria-label="Toggle sound">{muted ? <Volume2 size={18} /> : <Mic size={18} />}</button><div className="nav-profile"><span>{profile.avatar}</span><strong>{profile.name}</strong></div></div><button className="menu-button"><Menu size={22} /></button></nav>
-    {view === "home" && <HomeView profile={profile} setView={setView} setDraftName={setDraftName} draftName={draftName} selectedAvatar={selectedAvatar} setSelectedAvatar={setSelectedAvatar} saveProfile={saveProfile} />}
+    {view === "home" && <HomeView profile={profile} setView={setView} setDraftName={setDraftName} draftName={draftName} selectedAvatar={selectedAvatar} setSelectedAvatar={setSelectedAvatar} saveProfile={saveProfile} randomizeProfile={randomizeProfile} />}
     {view === "create" && <CreateRoomView maxPlayers={maxPlayers} setMaxPlayers={setMaxPlayers} startingCards={startingCards} setStartingCards={setStartingCards} roomRules={roomRules} setRoomRules={setRoomRules} teamMode={teamMode} setTeamMode={setTeamMode} loading={createPending} onBack={leaveToHome} onCreate={createRoom} />}
     {view === "join" && <JoinView code={joinCode} setCode={setJoinCode} loading={joinPending} onBack={leaveToHome} onJoin={joinRoom} onPasteError={() => setNotice("Clipboard unavailable \u2014 type the 6-character code directly.")} />}
-    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} startPending={startPending || lobbyStarting} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={leaveToHome} onStart={startRound} />}
+    {view === "lobby" && <Lobby room={room} players={players} maxPlayers={maxPlayers} startingCards={startingCards} roomRules={roomRules} teamMode={teamMode} isHost={profile.id === roomHostId} startPending={startPending || lobbyStarting} connectionState={connectionState} voice={voiceSnapshot} onJoinVoice={handleJoinVoice} onLeaveVoice={handleLeaveVoice} onToggleVoiceMute={handleToggleVoiceMute} onHostMuteAll={handleHostMuteAll} onReconnectVoice={handleReconnectVoice} copied={copied} onCopyRoom={() => copy(room, "room")} onCopyLink={() => copy(`${window.location.origin}?room=${room}`, "link")} onBack={leaveToHome} onStart={startRound} />}
     <AnimatePresence>{notice && <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }} className="toast">{notice}</motion.div>}</AnimatePresence>
   </main>;
 }
@@ -1981,7 +2349,7 @@ const HOME_SHOWCASE_CARDS = [
   { kind: "wild" as const, corner: "W", kicker: "WILD" },
 ];
 
-function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, setSelectedAvatar, saveProfile }: { profile: Profile; setView: (v: View) => void; setDraftName: (v: string) => void; draftName: string; selectedAvatar: string; setSelectedAvatar: (v: string) => void; saveProfile: () => void }) {
+function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, setSelectedAvatar, saveProfile, randomizeProfile }: { profile: Profile; setView: (v: View) => void; setDraftName: (v: string) => void; draftName: string; selectedAvatar: string; setSelectedAvatar: (v: string) => void; saveProfile: () => void; randomizeProfile: () => void }) {
   const [showcaseIdx, setShowcaseIdx] = useState(0);
   const [justSaved, setJustSaved] = useState(false);
   const saveTimerRef = useRef<number | null>(null);
@@ -2103,7 +2471,7 @@ function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, s
         >
           <span><span className="live-dot" /> Live private rooms</span>
           <span>Classic matching</span>
-          <span>2{"\u2013"}4 players</span>
+          <span>2{"\u2013"}{MAX_PLAYERS} players</span>
         </motion.div>
       </div>
 
@@ -2201,7 +2569,7 @@ function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, s
           aria-hidden="true"
         >
           <span>TABLE SLOTS</span>
-          <b>02–04</b>
+          <b>02{"\u2013"}25</b>
         </motion.div>
         <motion.div
           className="compact-chip compact-chip-bottom"
@@ -2249,7 +2617,7 @@ function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, s
             />
           </label>
           <div className="home-avatar-picker" aria-label="Choose avatar">
-            {avatars.slice(0, 6).map((avatar) => (
+            {avatars.map((avatar) => (
               <motion.button
                 key={avatar}
                 type="button"
@@ -2263,15 +2631,28 @@ function HomeView({ profile, setView, setDraftName, draftName, selectedAvatar, s
               </motion.button>
             ))}
           </div>
-          <motion.button
-            type="button"
-            whileHover={{ scale: 1.04 }}
-            whileTap={{ scale: 0.94 }}
-            className={"save-button home-save-button" + (justSaved ? " saved" : "")}
-            onClick={handleSave}
-          >
-            <Check size={16} /> {justSaved ? "Saved" : "Save"}
-          </motion.button>
+          <div className="home-profile-actions">
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.06, rotate: 12 }}
+              whileTap={{ scale: 0.92 }}
+              className="home-shuffle-button"
+              onClick={randomizeProfile}
+              aria-label="Randomize name and avatar"
+              title="Roll random name & avatar"
+            >
+              <Shuffle size={14} />
+            </motion.button>
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.04 }}
+              whileTap={{ scale: 0.94 }}
+              className={"save-button home-save-button" + (justSaved ? " saved" : "")}
+              onClick={handleSave}
+            >
+              <Check size={16} /> {justSaved ? "Saved" : "Save"}
+            </motion.button>
+          </div>
         </div>
       </div>
 
@@ -2486,10 +2867,10 @@ function CreateRoomView({
             <Palette size={22} />
           </div>
           <label className="setting-label">
-            Players <span>{maxPlayers} max</span>
+            Players <span>{maxPlayers} max (up to {MAX_PLAYERS})</span>
           </label>
-          <div className="segmented">
-            {[2, 3, 4].map((value) => (
+          <div className="segmented segmented-large">
+            {[2, 4, 8, 12, 25].map((value) => (
               <button
                 key={value}
                 type="button"
@@ -2503,6 +2884,25 @@ function CreateRoomView({
                 <small>players</small>
               </button>
             ))}
+          </div>
+          <div className="player-count-fine">
+            <input
+              type="range"
+              aria-label="Exact maximum players"
+              min={MIN_PLAYERS}
+              max={MAX_PLAYERS}
+              value={maxPlayers}
+              onChange={(e) => {
+                const next = Math.max(MIN_PLAYERS, Math.min(MAX_PLAYERS, Number(e.target.value) || MIN_PLAYERS));
+                setMaxPlayers(next);
+                if (next !== 4) setTeamMode(false);
+              }}
+            />
+            <div className="range-labels">
+              <span>{MIN_PLAYERS} {"\u00b7"} duel</span>
+              <span>{maxPlayers} seated</span>
+              <span>{MAX_PLAYERS} {"\u00b7"} arena</span>
+            </div>
           </div>
           <label className="setting-label">
             Starting hand <span>{startingCards} cards</span>
@@ -2739,6 +3139,13 @@ function Lobby({
   teamMode,
   isHost,
   startPending,
+  connectionState,
+  voice,
+  onJoinVoice,
+  onLeaveVoice,
+  onToggleVoiceMute,
+  onHostMuteAll,
+  onReconnectVoice,
   copied,
   onCopyRoom,
   onCopyLink,
@@ -2753,6 +3160,13 @@ function Lobby({
   teamMode: boolean;
   isHost: boolean;
   startPending: boolean;
+  connectionState: "online" | "reconnecting" | "offline";
+  voice: VoiceSnapshot;
+  onJoinVoice: () => void;
+  onLeaveVoice: () => void;
+  onToggleVoiceMute: () => void;
+  onHostMuteAll: () => void;
+  onReconnectVoice: () => void;
   copied: string;
   onCopyRoom: () => void;
   onCopyLink: () => void;
@@ -2763,9 +3177,11 @@ function Lobby({
     .filter((rule) => roomRules[rule.key])
     .map((rule) => rule.icon === "!" ? "UNO penalty" : rule.label);
   const canHostStart = isHost && players.length >= 2 && !startPending;
+  const isLargeLobby = maxPlayers > 4;
+  const remainingSeats = Math.max(0, maxPlayers - players.length);
 
   return (
-    <section className="flow-page lobby-page">
+    <section className={`flow-page lobby-page ${isLargeLobby ? "large-lobby" : ""}`}>
       <div className="lobby-top">
         <button type="button" className="back-button" onClick={onBack}>
           <ArrowLeft size={17} /> Leave room
@@ -2795,6 +3211,16 @@ function Lobby({
           </h1>
         </div>
         <div className="lobby-actions">
+          <VoiceControlBar
+            voice={voice}
+            isHost={isHost}
+            compact
+            onJoin={onJoinVoice}
+            onLeave={onLeaveVoice}
+            onToggleMute={onToggleVoiceMute}
+            onHostMuteAll={onHostMuteAll}
+            onReconnect={onReconnectVoice}
+          />
           <motion.button
             type="button"
             whileHover={{ y: -2 }}
@@ -2824,41 +3250,61 @@ function Lobby({
                 Players <span>{players.length}/{maxPlayers}</span>
               </h2>
             </div>
-            <span className="live-badge">
-              <span className="live-dot" /> LIVE
+            <span className={`live-badge ${connectionState !== "online" ? "reconnecting" : ""}`}>
+              <span className="live-dot" /> {connectionState === "online" ? "LIVE" : connectionState === "offline" ? "OFFLINE" : "SYNCING"}
             </span>
           </div>
-          <div className="lobby-players">
-            {players.map((player, index) => (
-              <motion.div
-                className="lobby-player"
-                key={player.id}
-                initial={{ opacity: 0, y: 10, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ delay: 0.08 + index * 0.06 }}
-              >
-                <div className="avatar">{player.avatar}</div>
-                <div>
-                  <strong>{player.name}</strong>
-                  <span>{player.host ? "Host" : "Ready to play"}</span>
+          <div className={`lobby-players ${isLargeLobby ? "compact-large" : ""}`}>
+            {players.map((player, index) => {
+              const pVoice = voice.participants[player.id];
+              return (
+                <motion.div
+                  className={`lobby-player ${player.connected === false ? "offline" : ""}`}
+                  key={player.id}
+                  initial={{ opacity: 0, y: 8, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  transition={{ delay: Math.min(0.32, 0.04 + index * 0.02) }}
+                >
+                  <div className="avatar">{player.avatar}</div>
+                  <div className="lobby-player-meta">
+                    <strong>{player.name}</strong>
+                    <span>{player.connected === false ? "Reconnecting..." : player.host ? "Host" : "Ready to play"}</span>
+                  </div>
+                  {pVoice?.joined && (
+                    <span className={`lobby-voice-dot ${pVoice.speaking ? "speaking" : pVoice.muted ? "muted" : "live"}`} title={pVoice.muted ? "Muted" : "In voice"}>
+                      {pVoice.muted ? "M" : "V"}
+                    </span>
+                  )}
+                  {player.host && <Crown className="gold" size={17} />}
+                  {player.ready && (
+                    <span className="ready">
+                      <Check size={13} /> Ready
+                    </span>
+                  )}
+                </motion.div>
+              );
+            })}
+            {!isLargeLobby ? (
+              Array.from({ length: remainingSeats }).map((_, i) => (
+                <div className="empty-seat" key={i}>
+                  <span>+</span>
+                  <div>
+                    <strong>Open seat</strong>
+                    <small>Invite a friend with the room code</small>
+                  </div>
                 </div>
-                {player.host && <Crown className="gold" size={17} />}
-                {player.ready && (
-                  <span className="ready">
-                    <Check size={13} /> Ready
-                  </span>
-                )}
-              </motion.div>
-            ))}
-            {Array.from({ length: Math.max(0, maxPlayers - players.length) }).map((_, i) => (
-              <div className="empty-seat" key={i}>
-                <span>+</span>
-                <div>
-                  <strong>Open seat</strong>
-                <small>Invite a friend with the room code</small>
+              ))
+            ) : (
+              remainingSeats > 0 && (
+                <div className="empty-seat compact-summary">
+                  <span>+{remainingSeats}</span>
+                  <div>
+                    <strong>{remainingSeats} open {remainingSeats === 1 ? "seat" : "seats"}</strong>
+                    <small>Share code {room} (up to {maxPlayers} players)</small>
+                  </div>
                 </div>
-              </div>
-            ))}
+              )
+            )}
           </div>
         </div>
 
@@ -3079,7 +3525,7 @@ function AdminDeckModal({
   );
 }
 
-type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }> };
+type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }>; connectionState: "online" | "reconnecting" | "offline"; voice: VoiceSnapshot; onJoinVoice: () => void; onLeaveVoice: () => void; onToggleVoiceMute: () => void; onHostMuteAll: () => void; onReconnectVoice: () => void; tableReactions: TableReactionBroadcast[]; onSendReaction: (kind: TableReactionKind, content: string, stickerId?: string, target?: { id: string; name: string }) => void };
 
 
 function StopwatchIcon() {
@@ -3369,11 +3815,269 @@ function seatOriginCoords(playerId: string | undefined, game: GameState, profile
   if (!playerId || playerId === profileId) {
     return { left: "51%", top: "86%", rotate: -3, scale: 0.9 };
   }
+  if (game.players.length > 4) {
+    return { left: "50%", top: "17%", rotate: 0, scale: 0.44 };
+  }
   const seat = getOpponentSeats(game.players, profileId).find(({ player }) => player.id === playerId)?.seat;
   if (seat === 1) return { left: "58%", top: "13.5%", rotate: 4, scale: 0.56 };
   if (seat === 2) return { left: "21%", top: "53%", rotate: -18, scale: 0.52 };
   if (seat === 3) return { left: "79%", top: "53%", rotate: 18, scale: 0.52 };
   return { left: "51%", top: "86%", rotate: -3, scale: 0.9 };
+}
+
+function seatReactionCoords(playerId: string, game: GameState, profileId: string, largeRoom: boolean, slotOffset: number) {
+  const jitterX = slotOffset === 0 ? 0 : (slotOffset % 2 === 1 ? -1 : 1) * Math.min(4, Math.ceil(slotOffset / 2) * 2.2);
+  const jitterY = slotOffset * -2.2;
+  if (largeRoom) {
+    return { left: `${50 + jitterX}%`, top: `${34 + jitterY}%` };
+  }
+  if (playerId === profileId) {
+    return { left: `clamp(68px, ${19 + jitterX}%, 300px)`, top: `${51 + jitterY}%` };
+  }
+  const seat = getOpponentSeats(game.players, profileId).find(({ player }) => player.id === playerId)?.seat;
+  if (seat === 1) return { left: `clamp(72px, ${41.5 + jitterX}%, calc(100% - 72px))`, top: `${22 + jitterY}%` };
+  if (seat === 2) return { left: `clamp(68px, ${19.5 + jitterX}%, 36%)`, top: `${39 + jitterY}%` };
+  if (seat === 3) return { left: `clamp(64%, ${80.5 + jitterX}%, calc(100% - 68px))`, top: `${39 + jitterY}%` };
+  return { left: `${50 + jitterX}%`, top: `${34 + jitterY}%` };
+}
+
+function WildChoosingCenter({ choosingPlayer, isLocalChooser }: { choosingPlayer: UnoPlayer; isLocalChooser: boolean }) {
+  return (
+    <motion.div
+      className="wild-choosing-center"
+      initial={{ opacity: 0, scale: 0.84 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.92 }}
+      transition={{ duration: 0.22 }}
+      aria-live="polite"
+      aria-label={`${choosingPlayer.name} is choosing the next color`}
+    >
+      <div className="wild-prism-glow" aria-hidden="true" />
+      <div className="wild-prism-ring" aria-hidden="true" />
+      <div className="wild-orbit-gems" aria-hidden="true">
+        <span className="wild-gem red" />
+        <span className="wild-gem blue" />
+        <span className="wild-gem yellow" />
+        <span className="wild-gem green" />
+      </div>
+      {!isLocalChooser && (
+        <div className="wild-choosing-banner-slot">
+          <motion.div
+            className="wild-choosing-banner"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 4 }}
+          >
+            <span className="wild-choosing-avatar" aria-hidden="true">{choosingPlayer.avatar}</span>
+            <strong>{choosingPlayer.name}</strong>
+            <span>choosing color</span>
+            <span className="wild-color-dots" aria-hidden="true">
+              <i className="r" /><i className="b" /><i className="y" /><i className="g" />
+            </span>
+          </motion.div>
+        </div>
+      )}
+    </motion.div>
+  );
+}
+
+function TableReactionLayer({ reactions, game, profileId, largeRoom }: { reactions: TableReactionBroadcast[]; game: GameState; profileId: string; largeRoom: boolean }) {
+  const seenBySeat = new Map<string, number>();
+  const stageReactions = largeRoom
+    ? reactions
+    : reactions.filter((reaction) => !reaction.targetId);
+
+  return (
+    <div className="table-reaction-layer" aria-live="polite" aria-label="Live player reactions">
+      <AnimatePresence>
+        {stageReactions.map((reaction) => {
+          const seatKey = largeRoom ? "stage" : reaction.actorId;
+          const slotOffset = seenBySeat.get(seatKey) ?? 0;
+          seenBySeat.set(seatKey, slotOffset + 1);
+          const pos = seatReactionCoords(reaction.actorId, game, profileId, largeRoom, slotOffset);
+          const sticker = reaction.kind === "sticker" ? findTableSticker(reaction.stickerId) : undefined;
+          const isSelf = reaction.actorId === profileId;
+
+          return (
+            <motion.div
+              key={reaction.reactionId}
+              className={`table-reaction-burst kind-${reaction.kind}`}
+              style={{ left: pos.left, top: pos.top }}
+              initial={{ opacity: 0, scale: 0.45, x: "-50%", y: "-22%" }}
+              animate={{ opacity: 1, scale: [0.45, 1.12, 1], x: "-50%", y: "-58%" }}
+              exit={{ opacity: 0, scale: 0.72, x: "-50%", y: "-82%" }}
+              transition={{ duration: 0.34, ease: [0.22, 1, 0.36, 1] }}
+            >
+              {(!isSelf || largeRoom || Boolean(reaction.targetName)) && (
+                <span className="reaction-sender-tag">
+                  {reaction.actorAvatar} {reaction.actorName}
+                  {reaction.targetName ? ` \u2192 ${reaction.targetName}` : ""}
+                </span>
+              )}
+              {reaction.kind === "emoji" ? (
+                <motion.span
+                  className="reaction-emoji-pop"
+                  animate={{ rotate: [0, -10, 10, -4, 0], scale: [1, 1.14, 1] }}
+                  transition={{ duration: 0.65 }}
+                >
+                  {reaction.content}
+                </motion.span>
+              ) : reaction.kind === "sticker" ? (
+                <div className={`reaction-sticker-card tone-${sticker?.tone ?? "gold"}`}>
+                  <span className="reaction-sticker-card-badge">{sticker?.badge ?? "\u2728"}</span>
+                  <div className="reaction-sticker-card-text">
+                    <strong>{sticker?.title ?? reaction.content}</strong>
+                    {sticker?.subtitle && <small>{sticker.subtitle}</small>}
+                  </div>
+                </div>
+              ) : (
+                <div className="reaction-phrase-pill">{reaction.content}</div>
+              )}
+            </motion.div>
+          );
+        })}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function ProfileReactionPicker({
+  target,
+  seat,
+  text,
+  setText,
+  canPeek,
+  isPeeked,
+  onTogglePeek,
+  onSend,
+  onClose,
+}: {
+  target: UnoPlayer;
+  seat: 1 | 2 | 3 | "self" | "large";
+  text: string;
+  setText: (value: string) => void;
+  canPeek: boolean;
+  isPeeked: boolean;
+  onTogglePeek: () => void;
+  onSend: (kind: TableReactionKind, content: string, stickerId?: string) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [onClose]);
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    onSend("text", cleaned);
+    setText("");
+  };
+
+  return (
+    <div className="profile-picker-backdrop" onClick={onClose} aria-hidden="false">
+      <div className={`profile-reaction-anchor picker-seat-${seat}`} onClick={(event) => event.stopPropagation()}>
+        <motion.section
+          className="profile-reaction-card"
+          role="dialog"
+          aria-label={`Send emoji or text to ${target.name}`}
+          initial={{ opacity: 0, scale: 0.9, y: 8 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          exit={{ opacity: 0, scale: 0.92, y: 6 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+        >
+        <div className="profile-picker-head">
+          <div className="profile-picker-target">
+            <span className="profile-picker-avatar" aria-hidden="true">{target.avatar}</span>
+            <div>
+              <small>SEND REACTION TO</small>
+              <strong>{target.name}</strong>
+            </div>
+          </div>
+          <div className="profile-picker-head-actions">
+            {canPeek && (
+              <button
+                type="button"
+                className={`profile-peek-btn ${isPeeked ? "active" : ""}`}
+                onClick={() => {
+                  onTogglePeek();
+                  onClose();
+                }}
+                title={isPeeked ? "Hide opponent cards" : "Peek opponent cards (Admin)"}
+              >
+                {isPeeked ? <EyeOff size={13} /> : <Eye size={13} />}
+                <span>{isPeeked ? "Hide" : "Peek"}</span>
+              </button>
+            )}
+            <button type="button" className="profile-picker-close" onClick={onClose} aria-label="Close reaction picker">
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+
+        <div className="profile-picker-emojis" role="group" aria-label="Quick emojis">
+          {TABLE_QUICK_EMOJIS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="profile-emoji-btn"
+              onClick={() => onSend("emoji", item.emoji)}
+              aria-label={`Send ${item.label} to ${target.name}`}
+              title={item.label}
+            >
+              {item.emoji}
+            </button>
+          ))}
+        </div>
+
+        <div className="profile-picker-stickers" role="group" aria-label="Stickers">
+          {TABLE_STICKERS.slice(0, 6).map((sticker) => (
+            <button
+              key={sticker.id}
+              type="button"
+              className={`profile-sticker-chip tone-${sticker.tone}`}
+              onClick={() => onSend("sticker", sticker.title, sticker.id)}
+              title={sticker.subtitle}
+            >
+              <span>{sticker.badge}</span>
+              <strong>{sticker.title}</strong>
+            </button>
+          ))}
+        </div>
+
+        <div className="profile-picker-quick-texts">
+          {PROFILE_QUICK_TEXTS.map((phrase) => (
+            <button
+              key={phrase}
+              type="button"
+              className="profile-quick-text-btn"
+              onClick={() => onSend("text", phrase)}
+            >
+              {phrase}
+            </button>
+          ))}
+        </div>
+
+        <form className="profile-picker-form" onSubmit={handleSubmit}>
+          <input
+            type="text"
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            placeholder={`Send text to ${target.name}...`}
+            maxLength={32}
+            aria-label={`Message to ${target.name}`}
+            autoFocus
+          />
+          <button type="submit" disabled={!text.trim()}>Send</button>
+        </form>
+        </motion.section>
+      </div>
+    </div>
+  );
 }
 
 function buildCircularWinKeyframes(origin: { left: string; top: string; rotate: number; scale: number }) {
@@ -3617,9 +4321,11 @@ function GameBoard(props: GameBoardProps) {
   const { game, profile, muted, setMuted, onBack, teamMode, roundStartedAt, dealPhase } = props;
   const active = activePlayer(game);
   const user = game.players.find((player) => player.id === profile.id)!;
-  const opponents = getOpponentSeats(game.players, profile.id);
+  const largeRoom = isLargeTableMode(game.players.length);
+  const opponents = largeRoom ? [] : getOpponentSeats(game.players, profile.id);
+  const rotationInfo = useMemo(() => getRotationInfo(game, profile.id), [game, profile.id]);
   const userSeatIndex = game.players.findIndex((player) => player.id === profile.id);
-  const partner = teamMode && game.players.length === 4 && userSeatIndex >= 0
+  const partner = !largeRoom && teamMode && game.players.length === 4 && userSeatIndex >= 0
     ? game.players[(userSeatIndex + 2) % 4]
     : null;
   const isUserOut = !!user.eliminated;
@@ -3628,14 +4334,33 @@ function GameBoard(props: GameBoardProps) {
   const pendingWildCard = props.selectedCard ?? (game.pendingColorSelection?.playerId === profile.id
     ? game.discardPile.find((item) => item.id === game.pendingColorSelection?.cardId) ?? null
     : null);
+  const choosingPlayer = game.status === "playing" && game.pendingColorSelection
+    ? game.players.find((player) => player.id === game.pendingColorSelection?.playerId) ?? null
+    : null;
+  const activeReactionsByPlayer = useMemo(() => {
+    const map: Record<string, TableReactionBroadcast> = {};
+    for (const item of props.tableReactions) {
+      if (!item.targetId) map[item.actorId] = item;
+    }
+    return map;
+  }, [props.tableReactions]);
+  const targetedReactionsByPlayer = useMemo(() => {
+    const map: Record<string, TableReactionBroadcast> = {};
+    for (const item of props.tableReactions) {
+      if (item.targetId) map[item.targetId] = item;
+    }
+    return map;
+  }, [props.tableReactions]);
   const handCenter = (user.hand.length - 1) / 2;
   const flightIsDraw = props.cardFlight?.kind === "draw";
   const flightIsWin = props.cardFlight?.kind === "win";
   const [roundSeconds, setRoundSeconds] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [reactionTab, setReactionTab] = useState<"stickers" | "emojis" | "phrases">("stickers");
+  const [profilePickerTarget, setProfilePickerTarget] = useState<{ player: UnoPlayer; seat: 1 | 2 | 3 | "self" | "large" } | null>(null);
+  const [profileReactionText, setProfileReactionText] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
-  const [chatMessage, setChatMessage] = useState("");
   const [actionToast, setActionToast] = useState("");
   const [winStage, setWinStage] = useState<"idle" | "flight" | "impact" | "modal">("idle");
   const [tableSlamShake, setTableSlamShake] = useState(false);
@@ -3648,6 +4373,7 @@ function GameBoard(props: GameBoardProps) {
   const [deckPickerOpen, setDeckPickerOpen] = useState(false);
   const clockTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
   const prevHistoryLenRef = useRef(game.playedHistory.length);
+  const prevPendingColorIdRef = useRef<string | undefined>(game.pendingColorSelection?.cardId);
   const rippleIdRef = useRef(0);
   const onTimeoutRef = useRef(props.onTimeout);
   onTimeoutRef.current = props.onTimeout;
@@ -3661,9 +4387,10 @@ function GameBoard(props: GameBoardProps) {
     setRevealedOpponentIds((current) => (current.includes(playerId) ? [] : [playerId]));
   };
 
-  const revealableOpponentIds = opponents
-    .filter(({ player }) => !player.eliminated && partner?.id !== player.id)
-    .map(({ player }) => player.id);
+  const revealableOpponentIds = (largeRoom
+    ? game.players.filter((player) => player.id !== profile.id && !player.eliminated)
+    : opponents.filter(({ player }) => !player.eliminated && partner?.id !== player.id).map(({ player }) => player)
+  ).map((player) => player.id);
   const activeRevealedCount = revealableOpponentIds.filter((id) => revealedOpponentIds.includes(id)).length;
 
   const handleClockClick = () => {
@@ -3721,7 +4448,7 @@ function GameBoard(props: GameBoardProps) {
           ? 250
           : props.isHost
             ? 2400
-            : 4200;
+            : 3600 + ((userSeatIndex >= 0 ? userSeatIndex : 1) % 6) * 550;
         remainingMs = Math.max(250, TURN_TIMEOUT_MS - elapsedMs + observerPad);
       }
     }
@@ -3740,6 +4467,15 @@ function GameBoard(props: GameBoardProps) {
     }, delayMs);
     return () => window.clearTimeout(impactTimer);
   }, [game.playedHistory.length, game.currentColor, game.status, props.cardFlight?.kind]);
+
+  useEffect(() => {
+    const prevPendingId = prevPendingColorIdRef.current;
+    const nextPendingId = game.pendingColorSelection?.cardId;
+    prevPendingColorIdRef.current = nextPendingId;
+    if (prevPendingId && !nextPendingId && game.status === "playing") {
+      setLandRipple({ id: ++rippleIdRef.current, color: game.currentColor, isWin: false });
+    }
+  }, [game.pendingColorSelection?.cardId, game.currentColor, game.status]);
 
   useEffect(() => {
     if (game.status !== "won") {
@@ -3780,14 +4516,8 @@ function GameBoard(props: GameBoardProps) {
     return () => window.clearTimeout(timer);
   }, [game.lastAction, game.playedHistory.length]);
 
-  useEffect(() => {
-    if (!chatMessage) return;
-    const timer = window.setTimeout(() => setChatMessage(""), 2100);
-    return () => window.clearTimeout(timer);
-  }, [chatMessage]);
-
-  const sendQuickChat = (message: string) => {
-    setChatMessage(message);
+  const sendReaction = (kind: TableReactionKind, content: string, stickerId?: string) => {
+    props.onSendReaction(kind, content, stickerId);
     setChatOpen(false);
   };
 
@@ -3798,14 +4528,22 @@ function GameBoard(props: GameBoardProps) {
     : recentDiscards;
 
   return (
-    <main className={"uno-game-screen" + (partner ? " team-mode" : "") + (tableSlamShake ? " table-slam-shake" : "")}>
+    <main className={"uno-game-screen" + (partner ? " team-mode" : "") + (largeRoom ? " large-room-mode" : "") + (tableSlamShake ? " table-slam-shake" : "")}>
       <div className="room-backdrop" aria-hidden="true" />
       <div className="wood-table" aria-hidden="true" />
       <header className="uno-hud">
         <div className="hud-left">
-          <div className="round-clock" onClick={handleClockClick} title="Round time">
-            <StopwatchIcon />
-            <strong>{formatTime(roundSeconds)}</strong>
+          <div className="hud-clock-row">
+            <div className="round-clock" onClick={handleClockClick} title="Round time">
+              <StopwatchIcon />
+              <strong>{formatTime(roundSeconds)}</strong>
+            </div>
+            {props.connectionState !== "online" && (
+              <span className="hud-connection-pill" role="status">
+                <WifiOff size={12} />
+                <span>{props.connectionState === "offline" ? "Offline" : "Reconnecting..."}</span>
+              </span>
+            )}
           </div>
           {props.adminAccess && (
             <div className="admin-hud-tools">
@@ -3813,7 +4551,7 @@ function GameBoard(props: GameBoardProps) {
                 type="button"
                 className={"admin-tool-chip" + (activeRevealedCount > 0 ? " active" : "")}
                 onClick={() => setRevealedOpponentIds(activeRevealedCount > 0 ? [] : revealableOpponentIds)}
-                title={activeRevealedCount > 0 ? "Hide revealed opponent cards" : "Show all opponent cards (or tap a player to peek just them)"}
+                title={activeRevealedCount > 0 ? "Hide revealed opponent cards" : "Show opponent cards (or tap a player to peek just them)"}
               >
                 {activeRevealedCount > 0 ? <EyeOff size={14} /> : <Eye size={14} />}
                 <span>{activeRevealedCount > 0 ? "Hide Cards" : "Show All"}</span>
@@ -3830,6 +4568,18 @@ function GameBoard(props: GameBoardProps) {
             </div>
           )}
         </div>
+        <div className="hud-voice-slot">
+          <VoiceControlBar
+            voice={props.voice}
+            isHost={Boolean(props.isHost)}
+            compact
+            onJoin={props.onJoinVoice}
+            onLeave={props.onLeaveVoice}
+            onToggleMute={props.onToggleVoiceMute}
+            onHostMuteAll={props.onHostMuteAll}
+            onReconnect={props.onReconnectVoice}
+          />
+        </div>
         <div className="hud-actions">
           <button className="hud-icon" onClick={() => setSettingsOpen((open) => !open)} aria-label="Game settings" aria-expanded={settingsOpen}>
             <GearIcon />
@@ -3843,6 +4593,45 @@ function GameBoard(props: GameBoardProps) {
       </header>
 
       <section className="uno-table-area">
+        {largeRoom ? (
+          <>
+            <LargeTableRoster
+              game={game}
+              localPlayerId={profile.id}
+              rotation={rotationInfo}
+              voiceParticipants={props.voice.participants}
+              activeReactions={activeReactionsByPlayer}
+              targetedReactions={targetedReactionsByPlayer}
+              onSelectPlayer={(player) => {
+                setChatOpen(false);
+                setProfileReactionText("");
+                setProfilePickerTarget((curr) => (curr?.player.id === player.id ? null : { player, seat: "large" }));
+              }}
+              adminAccess={props.adminAccess}
+              revealedOpponentIds={revealedOpponentIds}
+              onToggleRevealOpponent={toggleRevealOpponent}
+            />
+            {props.adminAccess && revealedOpponentIds.length === 1 && (() => {
+              const peeked = game.players.find((p) => p.id === revealedOpponentIds[0] && !p.eliminated);
+              if (!peeked) return null;
+              return (
+                <div className="large-admin-peek-bar">
+                  <div className="large-admin-peek-head">
+                    <strong>{peeked.avatar} {peeked.name}&apos;s hand ({peeked.hand.length})</strong>
+                    <button type="button" onClick={() => setRevealedOpponentIds([])} aria-label="Hide peeked hand">
+                      <X size={13} />
+                    </button>
+                  </div>
+                  <div className="large-admin-peek-cards">
+                    {peeked.hand.map((card) => (
+                      <CardView key={card.id} card={card} small />
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+          </>
+        ) : (
         <div className="opponents">
           {opponents.map(({ player, seat }) => {
             const isSeatOut = !!player.eliminated;
@@ -3852,8 +4641,10 @@ function GameBoard(props: GameBoardProps) {
             const isAdminRevealed = canTogglePeek && revealedOpponentIds.includes(player.id);
             const showVisibleHand = (!isSeatOut && partner?.id === player.id) || isAdminRevealed;
             const handlePeekClick = canTogglePeek ? () => toggleRevealOpponent(player.id) : undefined;
+            const topReaction = targetedReactionsByPlayer[player.id] ?? null;
+            const isPickerOpen = profilePickerTarget?.player.id === player.id;
             return (
-              <div className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""}`} key={player.id}>
+              <div className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""} ${topReaction ? "has-top-reaction" : ""}`} key={player.id}>
                 <div
                   className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""} ${isAdminRevealed ? "admin-visible-hand" : ""} ${canTogglePeek ? "admin-peekable" : ""}`}
                   aria-hidden={!showVisibleHand && !canTogglePeek}
@@ -3891,12 +4682,20 @@ function GameBoard(props: GameBoardProps) {
                   eliminated={isSeatOut}
                   placement={player.placement}
                   peekActive={isAdminRevealed}
-                  onClick={handlePeekClick}
+                  topReaction={topReaction}
+                  pickerOpen={isPickerOpen}
+                  hintTitle={`Send emoji or text to ${player.name}`}
+                  onClick={() => {
+                    setChatOpen(false);
+                    setProfileReactionText("");
+                    setProfilePickerTarget((curr) => (curr?.player.id === player.id ? null : { player, seat }));
+                  }}
                 />
               </div>
             );
           })}
         </div>
+        )}
 
         <div className="uno-draw-station">
           {yourTurn && game.pendingDraw > 0 && <div className="draw-penalty-hint">DRAW +{game.pendingDraw}</div>}
@@ -3914,8 +4713,17 @@ function GameBoard(props: GameBoardProps) {
           </button>
         </div>
 
-        <div className={"uno-discard-zone direction-" + (game.direction === 1 ? "clockwise" : "counterclockwise")}>
+        <div className={"uno-discard-zone direction-" + (game.direction === 1 ? "clockwise" : "counterclockwise") + (choosingPlayer ? " is-choosing-wild" : "")}>
           <DirectionOrbit direction={game.direction} color={game.currentColor} />
+          <AnimatePresence>
+            {choosingPlayer && (
+              <WildChoosingCenter
+                key={`wild-choosing-${game.pendingColorSelection?.cardId ?? choosingPlayer.id}`}
+                choosingPlayer={choosingPlayer}
+                isLocalChooser={choosingPlayer.id === profile.id}
+              />
+            )}
+          </AnimatePresence>
           {landRipple && (
             <motion.div
               key={landRipple.id}
@@ -3964,7 +4772,7 @@ function GameBoard(props: GameBoardProps) {
 
         <div className={"player-zone" + (isUserOut ? " player-out" : "")}>
           <div className={"player-hand-row" + (user.hand.length >= 9 ? " crowded" : "")}>
-            <div className="self-badge">
+            <div className={"self-badge" + (targetedReactionsByPlayer[user.id] ? " has-top-reaction" : "")}>
               <PlayerPill
                 profile={user}
                 active={yourTurn || (game.status === "won" && game.winnerId === profile.id && winStage !== "idle")}
@@ -3974,6 +4782,14 @@ function GameBoard(props: GameBoardProps) {
                 saidUno={user.saidUno}
                 eliminated={isUserOut}
                 placement={user.placement}
+                topReaction={targetedReactionsByPlayer[user.id] ?? null}
+                pickerOpen={profilePickerTarget?.player.id === user.id}
+                hintTitle="Set emoji or status on your profile"
+                onClick={() => {
+                  setChatOpen(false);
+                  setProfileReactionText("");
+                  setProfilePickerTarget((curr) => (curr?.player.id === user.id ? null : { player: user, seat: "self" }));
+                }}
                 className="self-pill"
               />
             </div>
@@ -4025,8 +4841,59 @@ function GameBoard(props: GameBoardProps) {
         </div>
 
         <div className="game-chat-area">
-          {chatOpen && <div className="quick-chat-menu">{["Nice move!", "Oops!", "Good game!", "UNO!"].map((message) => <button key={message} onClick={() => sendQuickChat(message)}>{message}</button>)}</div>}
-          <button className="game-chat-button" onClick={() => setChatOpen((open) => !open)} aria-label="Quick chat">
+          {chatOpen && (
+            <div className="quick-chat-menu reaction-tray" role="dialog" aria-label="Emojis, stickers and quick chat">
+              <div className="reaction-tabs" role="tablist" aria-label="Reaction type">
+                <button type="button" role="tab" aria-selected={reactionTab === "stickers"} className={reactionTab === "stickers" ? "active" : ""} onClick={() => setReactionTab("stickers")}>Stickers</button>
+                <button type="button" role="tab" aria-selected={reactionTab === "emojis"} className={reactionTab === "emojis" ? "active" : ""} onClick={() => setReactionTab("emojis")}>Emojis</button>
+                <button type="button" role="tab" aria-selected={reactionTab === "phrases"} className={reactionTab === "phrases" ? "active" : ""} onClick={() => setReactionTab("phrases")}>Chat</button>
+              </div>
+              {reactionTab === "stickers" && (
+                <div className="reaction-sticker-grid">
+                  {TABLE_STICKERS.map((sticker) => (
+                    <button
+                      key={sticker.id}
+                      type="button"
+                      className={`reaction-sticker-btn tone-${sticker.tone}`}
+                      onClick={() => sendReaction("sticker", sticker.title, sticker.id)}
+                    >
+                      <span className="reaction-sticker-icon" aria-hidden="true">{sticker.badge}</span>
+                      <span className="reaction-sticker-copy">
+                        <strong>{sticker.title}</strong>
+                        <small>{sticker.subtitle}</small>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {reactionTab === "emojis" && (
+                <div className="reaction-emoji-grid">
+                  {TABLE_QUICK_EMOJIS.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="reaction-emoji-btn"
+                      onClick={() => sendReaction("emoji", item.emoji)}
+                      aria-label={`Send ${item.label} emoji`}
+                      title={item.label}
+                    >
+                      {item.emoji}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {reactionTab === "phrases" && (
+                <div className="reaction-phrase-list">
+                  {TABLE_QUICK_PHRASES.map((message) => (
+                    <button key={message} type="button" onClick={() => sendReaction("text", message)}>
+                      {message}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <button className="game-chat-button" onClick={() => setChatOpen((open) => !open)} aria-label="Emojis, stickers & quick chat" aria-expanded={chatOpen}>
             <SmileyChatIcon />
             <span>Chat</span>
           </button>
@@ -4055,18 +4922,51 @@ function GameBoard(props: GameBoardProps) {
                 : { ...playArcKeys, x: "-50%", y: "-50%", opacity: 1 }}
             exit={flightIsDraw ? { top: "88%", scale: 0.62, opacity: 0 } : { scale: 1.06, opacity: 0 }}
             transition={flightIsWin
-              ? { duration: 0.68, ease: [0.32, 0.08, 0.24, 1] }
-              : { duration: 0.52, ease: [0.22, 1, 0.36, 1] }}
+              ? { duration: 0.54, ease: [0.32, 0.08, 0.24, 1] }
+              : { duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
           >
             <CardView card={props.cardFlight.card} small />
           </motion.div>
         </AnimatePresence>}
         <DrawCardFlights flights={props.drawFlights} game={game} profileId={profile.id} />
         <GameActionEffects game={game} profileId={profile.id} />
+        <TableReactionLayer reactions={props.tableReactions} game={game} profileId={profile.id} largeRoom={largeRoom} />
+        <AnimatePresence>
+          {profilePickerTarget && (() => {
+            const liveTarget = game.players.find((p) => p.id === profilePickerTarget.player.id) ?? profilePickerTarget.player;
+            const canPeekTarget = Boolean(
+              props.adminAccess &&
+              liveTarget.id !== profile.id &&
+              !liveTarget.eliminated &&
+              partner?.id !== liveTarget.id,
+            );
+            return (
+              <ProfileReactionPicker
+                key={`picker-${liveTarget.id}`}
+                target={liveTarget}
+                seat={profilePickerTarget.seat}
+                text={profileReactionText}
+                setText={setProfileReactionText}
+                canPeek={canPeekTarget}
+                isPeeked={revealedOpponentIds.includes(liveTarget.id)}
+                onTogglePeek={() => toggleRevealOpponent(liveTarget.id)}
+                onSend={(kind, content, stickerId) => {
+                  props.onSendReaction(kind, content, stickerId, { id: liveTarget.id, name: liveTarget.name });
+                  setProfilePickerTarget(null);
+                  setProfileReactionText("");
+                }}
+                onClose={() => {
+                  setProfilePickerTarget(null);
+                  setProfileReactionText("");
+                }}
+              />
+            );
+          })()}
+        </AnimatePresence>
 
-        {(props.notice || chatMessage || actionToast) && (
+        {(props.notice || actionToast) && (
           <motion.div className="table-toast" initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }}>
-            {chatMessage || props.notice || actionToast}
+            {props.notice || actionToast}
           </motion.div>
         )}
         {helpOpen && <div className="uno-modal-backdrop" onClick={() => setHelpOpen(false)}><section className="uno-help-card" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setHelpOpen(false)} aria-label="Close help"><X size={18} /></button><span className="section-kicker">QUICK RULES</span><h2>Match the card.</h2><p>Play a card that matches the color, number, or symbol on the pile. Wild PICK lets you choose a color so the next player draws until they get that color. Holding more than {MERCY_HAND_LIMIT} cards knocks you out in last place.</p><button className="help-ok" onClick={() => setHelpOpen(false)}>Got it</button></section></div>}
@@ -4132,7 +5032,8 @@ function GameBoard(props: GameBoardProps) {
 }
 
 function DrawCardFlights({ flights, game, profileId }: { flights: CardFlight[]; game: GameState; profileId: string }) {
-  const opponents = getOpponentSeats(game.players, profileId);
+  const isLarge = game.players.length > 4;
+  const opponents = isLarge ? [] : getOpponentSeats(game.players, profileId);
   const opponentTargets: Record<1 | 2 | 3, { left: string; top: string }> = {
     1: { left: "58%", top: "13.5%" },
     2: { left: "21%", top: "53%" },
@@ -4146,6 +5047,7 @@ function DrawCardFlights({ flights, game, profileId }: { flights: CardFlight[]; 
         const opponent = opponents.find(({ player }) => player.id === flight.targetId);
         let target: { left: string; top: string };
         if (isSelf) target = { left: "51%", top: "86%" };
+        else if (isLarge && flight.targetId) target = { left: "50%", top: "17%" };
         else if (opponent) target = opponentTargets[opponent.seat];
         else return null;
         const showFront = isSelf && flight.kind !== "deal";
@@ -4153,9 +5055,9 @@ function DrawCardFlights({ flights, game, profileId }: { flights: CardFlight[]; 
           key={flight.id}
           className={`uno-card-flight draw-flight ${isSelf ? "draw-to-self" : "draw-to-opponent"}`}
           initial={{ left: "var(--draw-pile-x)", top: "var(--draw-pile-y)", x: "-50%", y: "-50%", scale: 0.68, rotate: -14, opacity: 0 }}
-          animate={{ ...target, x: "-50%", y: "-50%", scale: isSelf ? 0.65 : 0.36, rotate: 0, opacity: 1 }}
+          animate={{ ...target, x: "-50%", y: "-50%", scale: isSelf ? 0.65 : 0.34, rotate: 0, opacity: 1 }}
           exit={{ scale: 0.2, opacity: 0 }}
-          transition={{ duration: 0.56, delay: flight.delay ?? 0, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.38, delay: flight.delay ?? 0, ease: [0.22, 1, 0.36, 1] }}
         >
           {showFront ? <CardView card={flight.card} small /> : <CardBack className="flight-card-back" />}
         </motion.div>;
@@ -4196,9 +5098,11 @@ function GameActionEffects({ game, profileId }: { game: GameState; profileId: st
     if (targetIndex < 0) targetIndex = (actorIndex + game.direction + playerCount) % playerCount;
   }
   const targetPlayer = targetIndex >= 0 ? game.players[targetIndex] : undefined;
-  const targetSeat = targetPlayer
+  const targetSeat = targetPlayer && game.players.length <= 4
     ? getOpponentSeats(game.players, profileId).find(({ player }) => player.id === targetPlayer.id)?.seat
-    : undefined;
+    : targetPlayer
+      ? 1
+      : undefined;
   const seat = targetPlayer?.id === profileId ? "self" : targetSeat ?? -1;
   const isDrawAction = !!effectCard && ["draw2", "draw4", "wild4", "draw6", "draw10"].includes(effectCard.kind);
   const drawLabel = effectCard?.kind === "draw2" ? "+2" : effectCard?.kind === "draw6" ? "+6" : effectCard?.kind === "draw10" ? "+10" : "+4";

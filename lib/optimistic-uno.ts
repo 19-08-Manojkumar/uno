@@ -14,9 +14,18 @@ import {
   type Card,
   type Color,
   type GameState,
+  type UnoPlayer,
 } from "./uno-engine";
 
 export type ClientGameAction = "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "admin_pick";
+
+export type BroadcastClassification = "duplicate" | "in_order" | "gap";
+
+export function classifyBroadcastEvent(currentVersion: number, incomingVersion: number): BroadcastClassification {
+  if (incomingVersion <= currentVersion) return "duplicate";
+  if (incomingVersion === currentVersion + 1) return "in_order";
+  return "gap";
+}
 
 export function shouldApplySyncSnapshot(params: {
   isNewSession: boolean;
@@ -24,10 +33,12 @@ export function shouldApplySyncSnapshot(params: {
   currentVersion: number;
   hasPendingMoves: boolean;
   rollback?: boolean;
+  needsRecovery?: boolean;
 }): boolean {
-  const { isNewSession, incomingVersion, currentVersion, hasPendingMoves, rollback } = params;
+  const { isNewSession, incomingVersion, currentVersion, hasPendingMoves, rollback, needsRecovery } = params;
   if (isNewSession || rollback) return true;
   if (hasPendingMoves) return false;
+  if (needsRecovery) return incomingVersion >= currentVersion;
   return incomingVersion > currentVersion;
 }
 
@@ -35,9 +46,23 @@ export function isMaskedDeckState(state: GameState): boolean {
   return state.drawPile.some((card) => card.id.startsWith("hidden-"));
 }
 
+export function applyOnlinePresenceToPlayers<T extends Pick<UnoPlayer, "id" | "connected">>(
+  players: T[],
+  onlineIds: ReadonlySet<string>,
+): T[] {
+  let changed = false;
+  const next = players.map((player) => {
+    const isOnline = onlineIds.has(player.id);
+    if (player.connected === isOnline) return player;
+    changed = true;
+    return { ...player, connected: isOnline };
+  });
+  return changed ? next : players;
+}
+
 /**
  * Predicts the immediate UI state locally using lib/uno-engine.ts so clicks update instantly.
- * Handles masked deck/opponent hands cleanly so dummy hidden cards never flash inside the user's hand.
+ * Handles masked deck/opponent hands cleanly so dummy hidden cards render as safe card backs until confirmed.
  */
 export function predictOptimisticAction(
   state: GameState,
@@ -107,23 +132,43 @@ export function predictOptimisticAction(
       if (!masked) {
         return { state: drawCards(state, 1, playerId) };
       }
-      // On masked online decks, advance turn immediately on penalty draws without injecting fake 'hidden-' Wild stubs.
+      const actorIndex = state.players.findIndex((player) => player.id === playerId);
+      if (actorIndex < 0) return { error: "Player not found." };
+      const actor = state.players[actorIndex];
+      const nextPlayers = state.players.map((player) => ({ ...player, hand: [...player.hand] }));
+
       if (state.pendingDraw > 0) {
+        const penalty = state.pendingDraw;
+        const placeholderCount = Math.min(penalty, Math.max(0, state.drawPile.length || penalty));
+        nextPlayers[actorIndex].saidUno = false;
         const nextTurn = nextIndexFrom(state, state.turnIndex, 1);
         return {
           state: {
             ...state,
+            players: nextPlayers,
+            drawPile: state.drawPile.slice(0, Math.max(0, state.drawPile.length - placeholderCount)),
             pendingDraw: 0,
             pendingKind: undefined,
             drawnCardId: undefined,
             forcedCardId: undefined,
             turnIndex: nextTurn,
-            lastAction: `${activePlayer(state)?.name || "You"} drew ${state.pendingDraw} penalty cards.`,
+            lastAction: `${actor.name} drew ${penalty} penalty card${penalty === 1 ? "" : "s"}.`,
           },
         };
       }
-      // Regular single/until-playable draw: keep board responsive and let server deliver the true drawn card cleanly.
-      return { state };
+
+      // Single/until-playable draw: append a face-down pending card back immediately (<50 ms) until server reveals the real card.
+      const drawnStub = hiddenCards(`${playerId}-opt-draw-${Date.now()}`, 1)[0];
+      nextPlayers[actorIndex].hand.push(drawnStub);
+      nextPlayers[actorIndex].saidUno = false;
+      return {
+        state: {
+          ...state,
+          players: nextPlayers,
+          drawPile: state.drawPile.slice(0, Math.max(0, state.drawPile.length - 1)),
+          lastAction: `${actor.name} is drawing a card...`,
+        },
+      };
     }
 
     case "end_turn": {
@@ -181,7 +226,7 @@ export function applyRoomBroadcastToState(
   currentVersion: number,
   teamMode: boolean,
   adminAccess: boolean,
-): { state: GameState; needsPrivateSync: boolean; addedCardsPlayerIds: string[]; newlyPlayedCards: Card[] } {
+): { state: GameState; needsPrivateSync: boolean; versionGap: boolean; addedCardsPlayerIds: string[]; newlyPlayedCards: Card[] } {
   const viewerBefore = current.players.find((player) => player.id === viewerId);
   const viewerMeta = event.players.find((player) => player.id === viewerId);
   const versionGap = event.version > currentVersion + 1;
@@ -231,7 +276,7 @@ export function applyRoomBroadcastToState(
       name: meta.name,
       avatar: meta.avatar,
       saidUno: meta.saidUno,
-      connected: meta.connected,
+      connected: meta.connected ?? existing.connected,
       eliminated: meta.eliminated,
       placement: meta.placement,
       hand: meta.eliminated
@@ -280,5 +325,5 @@ export function applyRoomBroadcastToState(
     lastAction: event.lastAction,
   };
 
-  return { state: nextState, needsPrivateSync, addedCardsPlayerIds, newlyPlayedCards };
+  return { state: nextState, needsPrivateSync, versionGap, addedCardsPlayerIds, newlyPlayedCards };
 }

@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { isSessionAdmin } from "../../../../lib/admin-auth";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
-import { playerGameView, publicGameView } from "../../../../lib/online-game";
+import { MAX_ROOM_PLAYERS, MIN_ROOM_PLAYERS, ROOM_FULL_MESSAGE, playerGameView, publicGameView } from "../../../../lib/online-game";
 import { buildRoomStartBroadcast, publishRoomBroadcast } from "../../../../lib/realtime-broadcast";
 import { DEFAULT_RULES, startGame, type GameState } from "../../../../lib/uno-engine";
 
@@ -23,8 +23,9 @@ export async function POST(request: NextRequest) {
 
   const { data: seats, error: seatsError } = await authorized.admin.from("room_players")
     .select("player_id, joined_at").eq("room_id", room.id).order("joined_at", { ascending: true });
-  if (seatsError || !seats || seats.length < 2) return jsonError("At least two players must join before the host can start.");
-  if (seats.length > room.max_players) return jsonError("This room has more players than its limit.", 409);
+  if (seatsError || !seats || seats.length < MIN_ROOM_PLAYERS) return jsonError("At least two players must join before the host can start.");
+  const roomLimit = Math.max(MIN_ROOM_PLAYERS, Math.min(MAX_ROOM_PLAYERS, Number(room.max_players) || MAX_ROOM_PLAYERS));
+  if (seats.length > roomLimit) return jsonError(`${ROOM_FULL_MESSAGE}: limit is ${roomLimit} players.`, 409);
 
   const ids = seats.map((seat) => seat.player_id);
   const { data: profiles, error: profilesError } = await authorized.admin.from("player_profiles")

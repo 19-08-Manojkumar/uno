@@ -212,4 +212,84 @@ describe("POST /api/game/action authoritative handler", () => {
     expect(illegalCard.status).toBe(409);
     expect(fake.getCommitCount()).toBe(0);
   });
+
+  it("handles 25-player rooms over single-round-trip RPC context with strict opponent hand masking and Server-Timing", async () => {
+    const players25 = Array.from({ length: 25 }, (_, i) => ({
+      id: `p-${i + 1}`,
+      name: `Player${i + 1}`,
+      avatar: "A",
+    }));
+    const game = startGame(players25, 5, DEFAULT_RULES);
+    game.turnIndex = 0;
+    game.discardPile = [{ id: "top-g3", color: "green", kind: "number", value: 3 }];
+    game.playedHistory = [...game.discardPile];
+    game.currentColor = "green";
+    const cardToPlay = { id: "p1-g9-custom", color: "green" as const, kind: "number" as const, value: 9 };
+    const p1Keep = { id: "p1-keep-secret", color: "yellow" as const, kind: "number" as const, value: 2 };
+    game.players[0].hand = [cardToPlay, p1Keep];
+
+    let storedState = structuredClone(game);
+    let version = 10;
+    const broadcasts: Array<{ topic: string; event: string; payload: unknown }> = [];
+    const rpcAdmin = {
+      async rpc(fnName: string, params: Record<string, unknown>) {
+        if (fnName === "get_game_action_context") {
+          return {
+            data: {
+              session_id: params.target_session,
+              room_id: "room-25",
+              version,
+              turn_started_at: new Date().toISOString(),
+              team_mode: false,
+              max_players: 25,
+              is_member: storedState.players.some((p) => p.id === params.actor_id),
+              state: storedState,
+            },
+            error: null,
+          };
+        }
+        if (fnName === "commit_game_state") {
+          if (params.expected_version !== version) return { data: null, error: { message: "stale game state" } };
+          version += 1;
+          storedState = structuredClone(params.next_state as GameState);
+          return {
+            data: { id: params.target_session, version, turn_started_at: new Date().toISOString() },
+            error: null,
+          };
+        }
+        return { data: null, error: { message: "unexpected rpc" } };
+      },
+      channel(topic: string) {
+        return {
+          async httpSend(event: string, payload: unknown) {
+            broadcasts.push({ topic, event, payload });
+            return { success: true as const };
+          },
+        };
+      },
+      async removeChannel() {
+        return "ok";
+      },
+    };
+
+    mockAuthorizeRequest.mockResolvedValue({ user: { id: "p-1" }, admin: rpcAdmin });
+    const res = await POST(
+      makeRequest({ sessionId: "sess-25", version: 10, actionId: "act-25-1", action: "play", cardId: cardToPlay.id }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Server-Timing")).toContain("action;dur=");
+    const json = await res.json();
+    expect(json.version).toBe(11);
+    expect(typeof json.serverMs).toBe("number");
+    expect(json.state.players).toHaveLength(25);
+    expect(json.state.players[0].hand).toEqual([p1Keep]);
+    for (let i = 1; i < 25; i++) {
+      expect(json.state.players[i].hand.every((c: { id: string }) => c.id.startsWith("hidden-"))).toBe(true);
+    }
+
+    expect(broadcasts).toHaveLength(1);
+    const wire = JSON.stringify(broadcasts[0].payload);
+    expect(wire).not.toContain("p1-keep-secret");
+    expect(wire).not.toContain(game.players[24].hand[0].id);
+  });
 });

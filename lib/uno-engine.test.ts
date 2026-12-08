@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   activePlayer,
   adminPickCard,
@@ -12,7 +14,9 @@ import {
   displayCard,
   drawCards,
   endTurn,
+  getRotationInfo,
   makeDeck,
+  MAX_PLAYERS,
   MERCY_HAND_LIMIT,
   playCard,
   roomCode,
@@ -20,7 +24,7 @@ import {
   timeoutTurn,
   validatePlay,
 } from "./uno-engine";
-import { playerGameView, publicGameView } from "./online-game";
+import { extractOnlineErrorMessage, isLargeTableMode, playerGameView, publicGameView, ROOM_FULL_MESSAGE, validateRoomJoinCapacity } from "./online-game";
 import {
   buildAdminCookieHeader,
   isAdminSecretMatch,
@@ -28,8 +32,20 @@ import {
   signAdminToken,
   verifyAdminToken,
 } from "./admin-auth";
-import { applyRoomBroadcastToState, predictOptimisticAction, shouldApplySyncSnapshot } from "./optimistic-uno";
-import { buildRoomActionBroadcast, buildRoomStartBroadcast, roomChannelName } from "./realtime-broadcast";
+import {
+  applyOnlinePresenceToPlayers,
+  applyRoomBroadcastToState,
+  classifyBroadcastEvent,
+  predictOptimisticAction,
+  shouldApplySyncSnapshot,
+} from "./optimistic-uno";
+import { buildRoomActionBroadcast, buildRoomStartBroadcast, buildTableReactionBroadcast, isTableReactionBroadcast, roomChannelName } from "./realtime-broadcast";
+import { generateRandomProfile, PLAYER_AVATARS, resolveStoredProfile } from "./player-profile";
+import { buildSiteMetadata, buildStructuredDataJsonLd, DEFAULT_SITE_URL, getSiteUrl, SITE_NAME } from "./site-seo";
+import { findTableSticker, TABLE_QUICK_EMOJIS, TABLE_STICKERS } from "./table-reactions";
+import { createVoiceSnapshot } from "./voice-chat";
+import { LargeTableRoster } from "../components/LargeTableRoster";
+import { VoiceControlBar } from "../components/VoiceControlBar";
 
 const players = [
   { id: "human", name: "Human", avatar: "H" },
@@ -966,5 +982,358 @@ describe("UNO engine and table rules", () => {
         rollback: true,
       }),
     ).toBe(true);
+    expect(
+      shouldApplySyncSnapshot({
+        isNewSession: false,
+        incomingVersion: 5,
+        currentVersion: 5,
+        hasPendingMoves: false,
+        needsRecovery: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("supports up to 25 players with scaled decks, rejects the 26th player with Room is full, and protects private hands", () => {
+    const twentyFive = Array.from({ length: MAX_PLAYERS }, (_, i) => ({
+      id: `p-${i + 1}`,
+      name: `Player_${i + 1}`,
+      avatar: "U",
+    }));
+    const largeGame = startGame(twentyFive, 9, DEFAULT_RULES);
+    expect(largeGame.players).toHaveLength(25);
+    const openingDraw = largeGame.discardPile[0]?.kind === "draw2" ? 2 : largeGame.discardPile[0]?.kind === "draw4" ? 4 : 0;
+    expect(largeGame.players[0].hand).toHaveLength(9 + openingDraw);
+    expect(largeGame.players.slice(1).every((p) => p.hand.length === 9)).toBe(true);
+    expect(largeGame.drawPile.length).toBeGreaterThanOrEqual(40);
+    expect(isLargeTableMode(largeGame.players.length)).toBe(true);
+
+    // Every dealt and remaining card keeps a globally unique ID across scaled deck copies.
+    const allIds = [
+      ...largeGame.drawPile.map((c) => c.id),
+      ...largeGame.discardPile.map((c) => c.id),
+      ...largeGame.players.flatMap((p) => p.hand.map((c) => c.id)),
+    ];
+    expect(new Set(allIds).size).toBe(allIds.length);
+
+    // 26th player cannot start or join a full 25-player room.
+    expect(() => startGame([...twentyFive, { id: "p-26", name: "Extra26", avatar: "U" }], 7, DEFAULT_RULES)).toThrow();
+    expect(validateRoomJoinCapacity({ memberCount: 25, maxPlayers: 25, alreadyMember: false })).toEqual({
+      ok: false,
+      error: ROOM_FULL_MESSAGE,
+    });
+    // Existing seated player can always reconnect even at 25/25.
+    expect(validateRoomJoinCapacity({ memberCount: 25, maxPlayers: 25, alreadyMember: true })).toEqual({ ok: true });
+    expect(
+      extractOnlineErrorMessage({ code: "P0001", details: null, hint: null, message: "room is full" }, "fallback"),
+    ).toBe(ROOM_FULL_MESSAGE);
+    expect(
+      extractOnlineErrorMessage(
+        { code: "P0001", details: null, hint: null, message: "player count must be 2 to 4" },
+        "fallback",
+      ),
+    ).toContain("202612070001_twenty_five_players.sql");
+
+    // Private view hides all 24 other hands while keeping seat count accurate.
+    const p1View = playerGameView(largeGame, "p-1", false, false);
+    expect(p1View.players[0].hand.every((c) => !c.id.startsWith("hidden-"))).toBe(true);
+    for (let i = 1; i < 25; i++) {
+      expect(p1View.players[i].hand).toHaveLength(9);
+      expect(p1View.players[i].hand.every((c) => c.id.startsWith("hidden-"))).toBe(true);
+      expect(p1View.players[i].hand.some((c) => canPlay(c, p1View, `p-${i + 1}`))).toBe(false);
+    }
+  });
+
+  it("tracks rotation order across clockwise, counterclockwise, reverse, skip, skip-all, and eliminated players", () => {
+    const seats = Array.from({ length: 6 }, (_, i) => ({ id: `u-${i + 1}`, name: `User${i + 1}`, avatar: "A" }));
+    const game = startGame(seats, 0, { ...DEFAULT_RULES, skipAll: true });
+    game.discardPile = [{ id: "top-r5", color: "red", kind: "number", value: 5 }];
+    game.playedHistory = [...game.discardPile];
+    game.currentColor = "red";
+    game.turnIndex = 0;
+    game.direction = 1;
+    game.players[1].eliminated = true;
+    game.players[1].placement = 6;
+    game.players[0].hand = [
+      { id: "r-rev", color: "red", kind: "reverse", value: null },
+      { id: "r-skipall", color: "red", kind: "skipAll", value: null },
+      { id: "r-9", color: "red", kind: "number", value: 9 },
+    ];
+    game.players[2].hand = [{ id: "r-skip", color: "red", kind: "skip", value: null }];
+    game.players[3].hand = [{ id: "r-3", color: "red", kind: "number", value: 3 }];
+    game.players[4].hand = [{ id: "r-4", color: "red", kind: "number", value: 4 }];
+    game.players[5].hand = [{ id: "r-6", color: "red", kind: "number", value: 6 }];
+
+    const cwInfo = getRotationInfo(game, "u-1");
+    expect(cwInfo.direction).toBe(1);
+    expect(cwInfo.activePlayer?.id).toBe("u-1");
+    expect(cwInfo.nextPlayer?.id).toBe("u-3"); // Skips eliminated u-2
+    expect(cwInfo.previousPlayer?.id).toBe("u-6");
+
+    // SkipAll keeps u-1 active again.
+    const afterSkipAll = playCard(game, "r-skipall", undefined, "u-1").state!;
+    expect(activePlayer(afterSkipAll).id).toBe("u-1");
+
+    // Reverse flips direction to -1 and moves cleanly to u-6.
+    const afterReverse = playCard(afterSkipAll, "r-rev", undefined, "u-1").state!;
+    expect(afterReverse.direction).toBe(-1);
+    expect(activePlayer(afterReverse).id).toBe("u-6");
+    const ccwInfo = getRotationInfo(afterReverse, "u-1");
+    expect(ccwInfo.direction).toBe(-1);
+    expect(ccwInfo.activePlayer?.id).toBe("u-6");
+    expect(ccwInfo.nextPlayer?.id).toBe("u-5");
+    expect(ccwInfo.previousPlayer?.id).toBe("u-1");
+  });
+
+  it("supports optimistic masked draw, duplicate/out-of-order broadcast classification, and presence reconnect", () => {
+    const seats = [
+      { id: "p1", name: "Alice", avatar: "A" },
+      { id: "p2", name: "Bob", avatar: "B" },
+      { id: "p3", name: "Cara", avatar: "C" },
+    ];
+    const canonical = startGame(seats, 0, DEFAULT_RULES);
+    canonical.turnIndex = 0;
+    canonical.discardPile = [{ id: "d-b7", color: "blue", kind: "number", value: 7 }];
+    canonical.playedHistory = [...canonical.discardPile];
+    canonical.currentColor = "blue";
+    canonical.players[0].hand = [{ id: "p1-r4", color: "red", kind: "number", value: 4 }];
+    canonical.players[1].hand = [{ id: "p2-b2", color: "blue", kind: "number", value: 2 }];
+    canonical.players[2].hand = [{ id: "p3-g8", color: "green", kind: "number", value: 8 }];
+    canonical.drawPile = [
+      { id: "deck-y1", color: "yellow", kind: "number", value: 1 },
+      { id: "deck-g2", color: "green", kind: "number", value: 2 },
+    ];
+
+    const p1View = playerGameView(canonical, "p1", false, false);
+    const drawPred = predictOptimisticAction(p1View, "p1", "draw");
+    expect(drawPred.state).toBeDefined();
+    expect(drawPred.state!.players[0].hand).toHaveLength(2);
+    expect(drawPred.state!.players[0].hand[1].id.startsWith("hidden-")).toBe(true);
+    expect(canPlay(drawPred.state!.players[0].hand[1], drawPred.state!, "p1")).toBe(false);
+
+    // Duplicate & out-of-order broadcast classification.
+    expect(classifyBroadcastEvent(5, 5)).toBe("duplicate");
+    expect(classifyBroadcastEvent(5, 4)).toBe("duplicate");
+    expect(classifyBroadcastEvent(5, 6)).toBe("in_order");
+    expect(classifyBroadcastEvent(5, 8)).toBe("gap");
+
+    // Presence keeps disconnected players in their seat and reconnects cleanly without reordering.
+    const offlineOnlineSet = new Set(["p1", "p3"]);
+    const withOffline = applyOnlinePresenceToPlayers(p1View.players, offlineOnlineSet);
+    expect(withOffline).toHaveLength(3);
+    expect(withOffline[1].id).toBe("p2");
+    expect(withOffline[1].connected).toBe(false);
+    const reconnectedSet = new Set(["p1", "p2", "p3"]);
+    const restored = applyOnlinePresenceToPlayers(withOffline, reconnectedSet);
+    expect(restored[1].connected).toBe(true);
+  });
+
+  it("renders a 25-player large-room rotation UI with hidden opponent cards and optional voice controls", () => {
+    const players25 = Array.from({ length: 25 }, (_, i) => ({
+      id: `seat-${i + 1}`,
+      name: `Racer${i + 1}`,
+      avatar: "U",
+    }));
+    const canonical = startGame(players25, 5, DEFAULT_RULES);
+    canonical.players[4].eliminated = true;
+    canonical.players[4].placement = 25;
+    canonical.players[2].connected = false;
+    canonical.players[1].saidUno = true;
+    const maskedView = playerGameView(canonical, "seat-1", false, false);
+    const secretOpponentCardId = canonical.players[3].hand[0].id;
+    const rotation = getRotationInfo(maskedView, "seat-1");
+
+    const rosterHtml = renderToStaticMarkup(
+      React.createElement(LargeTableRoster, {
+        game: maskedView,
+        localPlayerId: "seat-1",
+        rotation,
+        voiceParticipants: {
+          "seat-1": { playerId: "seat-1", joined: true, muted: false, speaking: true },
+          "seat-2": { playerId: "seat-2", joined: true, muted: true, speaking: false },
+        },
+      }),
+    );
+
+    expect(rosterHtml).toContain("Racer1");
+    expect(rosterHtml).toContain("Racer25");
+    expect(rosterHtml).toContain("#25 OUT");
+    expect(rosterHtml).toContain("OFFLINE");
+    expect(rosterHtml).toContain("UNO!");
+    expect(rosterHtml).toContain("NOW");
+    expect(rosterHtml).toContain("NEXT");
+    expect(rosterHtml).not.toContain("opponent-face-card");
+    expect(rosterHtml).not.toContain(secretOpponentCardId);
+
+    const disabledVoiceHtml = renderToStaticMarkup(
+      React.createElement(VoiceControlBar, {
+        voice: createVoiceSnapshot({ status: "disabled", disabledReason: "No SFU" }),
+        isHost: true,
+        onJoin: () => {},
+        onLeave: () => {},
+        onToggleMute: () => {},
+        onHostMuteAll: () => {},
+        onReconnect: () => {},
+      }),
+    );
+    expect(disabledVoiceHtml).toContain("Voice off");
+
+    const connectedVoiceHtml = renderToStaticMarkup(
+      React.createElement(VoiceControlBar, {
+        voice: createVoiceSnapshot({
+          status: "connected",
+          joined: true,
+          speaking: true,
+          participants: { "seat-1": { playerId: "seat-1", joined: true, muted: false, speaking: true } },
+        }),
+        isHost: true,
+        onJoin: () => {},
+        onLeave: () => {},
+        onToggleMute: () => {},
+        onHostMuteAll: () => {},
+        onReconnect: () => {},
+      }),
+    );
+    expect(connectedVoiceHtml).toContain("Mute all");
+    expect(connectedVoiceHtml).toContain("Speaking");
+  });
+});
+
+describe("random default profiles and live table reactions", () => {
+  it("generates unique-style random identities and upgrades legacy uncustomized Player One storage", () => {
+    const generated = Array.from({ length: 10 }, () => generateRandomProfile());
+    const distinctNames = new Set(generated.map((p) => p.name));
+    expect(distinctNames.size).toBeGreaterThan(5);
+
+    for (const profile of generated) {
+      expect(profile.name).not.toBe("Player One");
+      expect(profile.name.length).toBeGreaterThanOrEqual(2);
+      expect(profile.name.length).toBeLessThanOrEqual(18);
+      expect(PLAYER_AVATARS).toContain(profile.avatar);
+      expect(profile.customSaved).toBe(false);
+    }
+
+    const nullResolved = resolveStoredProfile(null);
+    expect(nullResolved.name).not.toBe("Player One");
+    expect(PLAYER_AVATARS).toContain(nullResolved.avatar);
+
+    const legacyDefault = resolveStoredProfile(JSON.stringify({ id: "u-legacy", name: "Player One", avatar: PLAYER_AVATARS[0] }));
+    expect(legacyDefault.id).toBe("u-legacy");
+    expect(legacyDefault.name).not.toBe("Player One");
+    expect(legacyDefault.name.length).toBeGreaterThanOrEqual(2);
+
+    const customSaved = resolveStoredProfile(JSON.stringify({
+      id: "u-custom",
+      name: "CaptainNova",
+      avatar: PLAYER_AVATARS[3],
+      customSaved: true,
+    }));
+    expect(customSaved).toEqual({
+      id: "u-custom",
+      name: "CaptainNova",
+      avatar: PLAYER_AVATARS[3],
+      customSaved: true,
+    });
+  });
+
+  it("builds and validates card-safe table reactions and renders them on large roster tiles", () => {
+    const sticker = TABLE_STICKERS[0];
+    expect(findTableSticker(sticker.id)?.title).toBe("UNO!");
+
+    const stickerBroadcast = buildTableReactionBroadcast({
+      roomId: "room-rxn",
+      actorId: "seat-1",
+      actorName: "Racer1",
+      actorAvatar: PLAYER_AVATARS[1],
+      kind: "sticker",
+      content: sticker.title,
+      stickerId: sticker.id,
+    });
+    expect(isTableReactionBroadcast(stickerBroadcast)).toBe(true);
+    expect("hand" in stickerBroadcast).toBe(false);
+    expect("drawPile" in stickerBroadcast).toBe(false);
+    expect(isTableReactionBroadcast({ type: "table_reaction", content: "" })).toBe(false);
+
+    const rosterPlayers = Array.from({ length: 6 }, (_, idx) => ({
+      id: `seat-${idx + 1}`,
+      name: `Player${idx + 1}`,
+      avatar: PLAYER_AVATARS[idx % PLAYER_AVATARS.length],
+    }));
+    const state = startGame(rosterPlayers);
+    const rotation = getRotationInfo(state, "seat-1");
+    const html = renderToStaticMarkup(
+      React.createElement(LargeTableRoster, {
+        game: playerGameView(state, "seat-1"),
+        localPlayerId: "seat-1",
+        rotation,
+        activeReactions: { "seat-1": stickerBroadcast },
+      }),
+    );
+
+    expect(html).toContain("is-reacting");
+    expect(html).toContain(sticker.badge);
+  });
+
+  it("supports direct click-on-profile targeted emojis and text rendered atop the target profile", () => {
+    const smile = TABLE_QUICK_EMOJIS.find((item) => item.id === "smile");
+    expect(smile?.emoji).toBe("\u{1F60A}");
+
+    const targetedText = buildTableReactionBroadcast({
+      roomId: "room-target",
+      actorId: "seat-1",
+      actorName: "Racer1",
+      actorAvatar: PLAYER_AVATARS[0],
+      targetId: "seat-3",
+      targetName: "Player3",
+      kind: "text",
+      content: "Gotcha!",
+    });
+
+    expect(targetedText.targetId).toBe("seat-3");
+    expect(targetedText.targetName).toBe("Player3");
+    expect(isTableReactionBroadcast(targetedText)).toBe(true);
+    expect(isTableReactionBroadcast({ ...targetedText, targetId: "" })).toBe(false);
+
+    const rosterPlayers = Array.from({ length: 6 }, (_, idx) => ({
+      id: `seat-${idx + 1}`,
+      name: `Player${idx + 1}`,
+      avatar: PLAYER_AVATARS[idx % PLAYER_AVATARS.length],
+    }));
+    const state = startGame(rosterPlayers);
+    const rotation = getRotationInfo(state, "seat-1");
+    const html = renderToStaticMarkup(
+      React.createElement(LargeTableRoster, {
+        game: playerGameView(state, "seat-1"),
+        localPlayerId: "seat-1",
+        rotation,
+        targetedReactions: { "seat-3": targetedText },
+      }),
+    );
+
+    expect(html).toContain("has-targeted-reaction");
+    expect(html).toContain("large-tile-targeted-bubble");
+    expect(html).toContain("Gotcha!");
+  });
+});
+
+describe("site SEO and metadata helpers", () => {
+  it("normalizes canonical URL, metadata, and structured VideoGame JSON-LD cleanly", () => {
+    expect(getSiteUrl({} as NodeJS.ProcessEnv)).toBe(DEFAULT_SITE_URL);
+    expect(getSiteUrl({ NEXT_PUBLIC_SITE_URL: "https://example.com/" } as unknown as NodeJS.ProcessEnv)).toBe("https://example.com");
+    expect(getSiteUrl({ VERCEL_PROJECT_PRODUCTION_URL: "uno-forge.vercel.app" } as unknown as NodeJS.ProcessEnv)).toBe("https://uno-forge.vercel.app");
+
+    const metadata = buildSiteMetadata({} as NodeJS.ProcessEnv);
+    expect(metadata.metadataBase?.toString()).toBe(`${DEFAULT_SITE_URL}/`);
+    expect(metadata.applicationName).toBe(SITE_NAME);
+    expect(metadata.openGraph?.siteName).toBe(SITE_NAME);
+    expect((metadata.twitter as { card?: string } | undefined)?.card).toBe("summary_large_image");
+
+    const parsedSchema = JSON.parse(buildStructuredDataJsonLd({} as NodeJS.ProcessEnv)) as {
+      "@type": string;
+      name: string;
+      numberOfPlayers: { minValue: number; maxValue: number };
+    };
+    expect(parsedSchema["@type"]).toBe("VideoGame");
+    expect(parsedSchema.name).toBe(SITE_NAME);
+    expect(parsedSchema.numberOfPlayers).toEqual({ "@type": "QuantitativeValue", minValue: 2, maxValue: 25 });
   });
 });

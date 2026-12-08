@@ -31,38 +31,104 @@ type ActionBody = {
   color?: Exclude<Color, "wild">;
 };
 
+type ActionContextRow = {
+  session_id: string;
+  room_id: string;
+  version: number;
+  turn_started_at: string;
+  team_mode: boolean;
+  is_member: boolean;
+  state: GameState;
+};
+
+async function loadActionContext(
+  admin: NonNullable<Awaited<ReturnType<typeof authorizeRequest>>>["admin"],
+  sessionId: string,
+  playerId: string,
+): Promise<{ context?: ActionContextRow; error?: Response }> {
+  // Single-round-trip path when migration 202612070001_twenty_five_players is applied.
+  if (typeof admin.rpc === "function") {
+    const rpcResult = await admin.rpc("get_game_action_context", {
+      target_session: sessionId,
+      actor_id: playerId,
+    });
+    if (!rpcResult.error && rpcResult.data) {
+      const row = (Array.isArray(rpcResult.data) ? rpcResult.data[0] : rpcResult.data) as Partial<ActionContextRow>;
+      if (row && row.session_id && row.state) {
+        if (!row.is_member) return { error: jsonError("You are not a member of this room.", 403) };
+        return { context: row as ActionContextRow };
+      }
+      if (!row || !row.session_id) return { error: jsonError("Game session not found.", 404) };
+    }
+  }
+
+  // Fallback for mocked unit tests or pre-migration databases (parallelized rather than 4 serial queries).
+  const { data: session, error: sessionError } = await admin
+    .from("game_sessions")
+    .select("id, room_id, version, turn_started_at")
+    .eq("id", sessionId)
+    .maybeSingle();
+  if (sessionError || !session) return { error: jsonError("Game session not found.", 404) };
+
+  const [roomRes, memberRes, stateRes] = await Promise.all([
+    admin.from("game_rooms").select("team_mode").eq("id", session.room_id).maybeSingle(),
+    admin.from("room_players").select("player_id").eq("room_id", session.room_id).eq("player_id", playerId).maybeSingle(),
+    admin.from("private_game_states").select("state").eq("session_id", session.id).single(),
+  ]);
+
+  if (!memberRes.data) return { error: jsonError("You are not a member of this room.", 403) };
+  if (stateRes.error || !stateRes.data?.state) return { error: jsonError("Game state is unavailable.", 404) };
+
+  return {
+    context: {
+      session_id: session.id,
+      room_id: session.room_id,
+      version: session.version,
+      turn_started_at: session.turn_started_at,
+      team_mode: roomRes.data?.team_mode === true,
+      is_member: true,
+      state: stateRes.data.state as GameState,
+    },
+  };
+}
+
 export async function POST(request: NextRequest) {
+  const startedMs = performance.now();
   const authorized = await authorizeRequest(request);
   if (!authorized) return jsonError("Supabase sign-in is missing or expired.", 401);
   let body: ActionBody;
   try { body = await request.json(); } catch { return jsonError("Invalid request body."); }
   if (!body.sessionId || typeof body.version !== "number" || !body.action) return jsonError("The game action is incomplete.");
 
-  const { data: session, error: sessionError } = await authorized.admin.from("game_sessions")
-    .select("id, room_id, version, turn_started_at").eq("id", body.sessionId).maybeSingle();
-  if (sessionError || !session) return jsonError("Game session not found.", 404);
-  const { data: room } = await authorized.admin.from("game_rooms").select("team_mode").eq("id", session.room_id).maybeSingle();
-  const { data: membership } = await authorized.admin.from("room_players")
-    .select("player_id").eq("room_id", session.room_id).eq("player_id", authorized.user.id).maybeSingle();
-  if (!membership) return jsonError("You are not a member of this room.", 403);
+  const loaded = await loadActionContext(authorized.admin, body.sessionId, authorized.user.id);
+  if (loaded.error || !loaded.context) return loaded.error ?? jsonError("Game session not found.", 404);
 
-  const { data: stored, error: stateError } = await authorized.admin.from("private_game_states")
-    .select("state").eq("session_id", session.id).single();
-  if (stateError || !stored?.state) return jsonError("Game state is unavailable.", 404);
-  const current = stored.state as GameState;
+  const session = {
+    id: loaded.context.session_id,
+    room_id: loaded.context.room_id,
+    version: loaded.context.version,
+    turn_started_at: loaded.context.turn_started_at,
+  };
+  const teamMode = loaded.context.team_mode === true;
+  const current = loaded.context.state;
   const playerId = authorized.user.id;
   const isAdmin = isSessionAdmin(request.headers.get("cookie"), playerId, current.adminPlayerIds);
   const actionId = typeof body.actionId === "string" && body.actionId.trim() ? body.actionId.trim().slice(0, 80) : undefined;
 
   if (actionId && current.recentActionIds?.some((entry) => entry.actionId === actionId && entry.actorId === playerId)) {
-    return Response.json({
-      sessionId: session.id,
-      version: session.version,
-      turnStartedAt: session.turn_started_at,
-      state: playerGameView(current, playerId, room?.team_mode === true, isAdmin),
-      deduplicated: true,
-      ...(isAdmin ? { adminAccess: true } : {}),
-    });
+    const serverMs = Math.round(performance.now() - startedMs);
+    return Response.json(
+      {
+        sessionId: session.id,
+        version: session.version,
+        turnStartedAt: session.turn_started_at,
+        state: playerGameView(current, playerId, teamMode, isAdmin),
+        deduplicated: true,
+        serverMs,
+        ...(isAdmin ? { adminAccess: true } : {}),
+      },
+      { headers: { "Server-Timing": `action;dur=${serverMs}` } },
+    );
   }
 
   if (session.version !== body.version) return jsonError("The game has changed. Syncing the latest turn now.", 409);
@@ -169,11 +235,16 @@ export async function POST(request: NextRequest) {
   });
   await publishRoomBroadcast(authorized.admin, session.room_id, "game_action", broadcast);
 
-  return Response.json({
-    sessionId: session.id,
-    version: savedSession.version,
-    turnStartedAt: savedSession.turn_started_at,
-    state: playerGameView(next, playerId, room?.team_mode === true, isAdmin),
-    ...(isAdmin ? { adminAccess: true } : {}),
-  });
+  const serverMs = Math.round(performance.now() - startedMs);
+  return Response.json(
+    {
+      sessionId: session.id,
+      version: savedSession.version,
+      turnStartedAt: savedSession.turn_started_at,
+      state: playerGameView(next, playerId, teamMode, isAdmin),
+      serverMs,
+      ...(isAdmin ? { adminAccess: true } : {}),
+    },
+    { headers: { "Server-Timing": `action;dur=${serverMs}` } },
+  );
 }
