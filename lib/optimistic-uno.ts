@@ -6,18 +6,125 @@ import {
   canDraw,
   canEndTurn,
   chooseColor,
+  chooseHandSwapTarget,
+  confirmHandRotation,
   declareUno,
   drawCards,
   endTurn,
+  keepHand,
   nextIndexFrom,
   playCard,
+  skipHandRotation,
   type Card,
   type Color,
   type GameState,
   type UnoPlayer,
 } from "./uno-engine";
 
-export type ClientGameAction = "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "admin_pick";
+export type ClientGameAction =
+  | "draw"
+  | "play"
+  | "choose_color"
+  | "choose_hand_swap"
+  | "choose_hand_swap_target"
+  | "keep_hand"
+  | "confirm_hand_rotation"
+  | "skip_hand_rotation"
+  | "end_turn"
+  | "declare_uno"
+  | "admin_pick";
+
+export type DrawFlightTargetKind = "self" | "opponent" | "large-roster";
+
+export type PlannedDrawCard = {
+  card: Card;
+  targetId: string;
+  targetKind: DrawFlightTargetKind;
+  delaySec: number;
+  showFace: boolean;
+  totalCount: number;
+  batchIndex: number;
+};
+
+function dedupeCards(cards: Card[]): Card[] {
+  const seen = new Set<string>();
+  const unique: Card[] = [];
+  for (const card of cards) {
+    if (seen.has(card.id)) continue;
+    seen.add(card.id);
+    unique.push(card);
+  }
+  return unique;
+}
+
+/**
+ * Builds sequential multi-card draw animations without blocking state updates,
+ * duplicating cards, leaking opponent faces, or flying cards to eliminated players.
+ */
+export function planDrawFlights(
+  before: GameState,
+  after: GameState,
+  localPlayerId: string,
+  initialDelayMs = 0,
+  staggerMs = 85,
+): PlannedDrawCard[] {
+  const plans: PlannedDrawCard[] = [];
+  let offsetMs = initialDelayMs;
+  const isLarge = after.players.length > 4;
+
+  for (const afterPlayer of after.players) {
+    if (afterPlayer.eliminated) continue;
+    const prevPlayer = before.players.find((item) => item.id === afterPlayer.id);
+    const prevHand = prevPlayer?.hand ?? [];
+    const prevIds = new Set(prevHand.map((card) => card.id));
+    let added = dedupeCards(afterPlayer.hand).filter((card) => !prevIds.has(card.id));
+    const deltaCount = Math.max(0, afterPlayer.hand.length - prevHand.length);
+    if (deltaCount === 0) continue;
+    if (added.length > deltaCount) {
+      added = added.slice(-deltaCount);
+    }
+    const isSelf = afterPlayer.id === localPlayerId;
+    if (isSelf) {
+      added = added.filter((card) => !card.id.startsWith("hidden-"));
+    }
+    if (added.length === 0) continue;
+
+    const targetKind: DrawFlightTargetKind = isSelf
+      ? "self"
+      : isLarge
+        ? "large-roster"
+        : "opponent";
+
+    added.forEach((card, index) => {
+      plans.push({
+        card,
+        targetId: afterPlayer.id,
+        targetKind,
+        delaySec: Number(((offsetMs + index * staggerMs) / 1000).toFixed(3)),
+        showFace: isSelf && !card.id.startsWith("hidden-"),
+        totalCount: added.length,
+        batchIndex: index,
+      });
+    });
+
+    offsetMs += added.length * staggerMs;
+  }
+
+  return plans;
+}
+
+/** Filters active card draw flights so eliminated players stop receiving cards immediately. */
+export function filterActiveDrawFlights<T extends { targetId?: string }>(
+  flights: T[],
+  state: GameState | null,
+): T[] {
+  if (!state || flights.length === 0) return flights;
+  const eliminatedIds = new Set(
+    state.players.filter((player) => player.eliminated).map((player) => player.id),
+  );
+  if (eliminatedIds.size === 0) return flights;
+  return flights.filter((flight) => !flight.targetId || !eliminatedIds.has(flight.targetId));
+}
 
 export type BroadcastClassification = "duplicate" | "in_order" | "gap";
 
@@ -68,34 +175,16 @@ export function predictOptimisticAction(
   state: GameState,
   playerId: string,
   action: ClientGameAction,
-  extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
-): { state?: GameState; error?: string; suppressFlight?: boolean } {
+  extra: { cardId?: string; color?: Exclude<Color, "wild">; targetPlayerId?: string } = {},
+): { state?: GameState; error?: string; suppressFlight?: boolean; maskedPendingDraw?: boolean } {
   const masked = isMaskedDeckState(state);
 
   switch (action) {
     case "play": {
       if (!extra.cardId) return { error: "Choose a card to play." };
       if (extra.cardId.startsWith("hidden-")) return { error: "Syncing your new cards..." };
-      const player = state.players.find((item) => item.id === playerId);
-      const played = player?.hand.find((item) => item.id === extra.cardId);
-      // With a masked opponent hand, skip temporary hand swapping on 7/0 locally; server returns exact swapped hand cleanly.
-      const needsSafeSevenZeroMask =
-        masked &&
-        state.rules.sevenZero &&
-        played?.kind === "number" &&
-        (played.value === 7 || played.value === 0);
-      const baseState = needsSafeSevenZeroMask
-        ? { ...state, rules: { ...state.rules, sevenZero: false } }
-        : state;
-      const result = playCard(baseState, extra.cardId, undefined, playerId);
+      const result = playCard(state, extra.cardId, undefined, playerId);
       if (!result.state) return { error: result.error };
-      if (needsSafeSevenZeroMask) {
-        result.state = {
-          ...result.state,
-          rules: state.rules,
-          lastAction: `${player?.name || "You"} played ${played.value}. Syncing hands...`,
-        };
-      }
       return { state: result.state };
     }
 
@@ -127,6 +216,70 @@ export function predictOptimisticAction(
       return { state: next };
     }
 
+    case "choose_hand_swap_target":
+    case "choose_hand_swap": {
+      if (!extra.targetPlayerId) return { error: "Choose a player to swap hands with." };
+      if (!masked) {
+        return chooseHandSwapTarget(state, playerId, extra.targetPlayerId);
+      }
+      const pending = state.pendingHandSwap;
+      if (state.status !== "playing" || !pending || pending.playerId !== playerId) {
+        return { error: "There is no hand swap waiting right now." };
+      }
+      const actorIndex = state.players.findIndex((p) => p.id === playerId && !p.eliminated);
+      const target = state.players.find((p) => p.id === extra.targetPlayerId && !p.eliminated && p.id !== playerId && p.hand.length > 0);
+      if (actorIndex < 0 || !target) {
+        return { error: "Choose an active opponent to swap hands with." };
+      }
+      // Preserve real known cards cleanly in masked mode instead of putting dummy UNO card-backs into local hand.
+      const nextPlayers = state.players.map((p) => ({ ...p, hand: [...p.hand] }));
+      nextPlayers[actorIndex].saidUno = false;
+      const nextTurn = nextIndexFrom(state, actorIndex, 1);
+      return {
+        state: {
+          ...state,
+          players: nextPlayers,
+          pendingHandSwap: undefined,
+          unoPendingPlayerId: undefined,
+          turnIndex: nextTurn,
+          lastAction: `${state.players[actorIndex].name} swapped hands with ${target.name}.`,
+        },
+      };
+    }
+
+    case "keep_hand": {
+      return keepHand(state, playerId);
+    }
+
+    case "confirm_hand_rotation": {
+      if (!masked) {
+        return confirmHandRotation(state, playerId);
+      }
+      const pending = state.pendingHandRotation;
+      if (state.status !== "playing" || !pending || pending.playerId !== playerId) {
+        return { error: "There is no hand rotation waiting right now." };
+      }
+      const actorIndex = state.players.findIndex((p) => p.id === playerId && !p.eliminated);
+      if (actorIndex < 0) return { error: "Only active players can rotate hands." };
+      // Preserve visible cards cleanly without inserting card-back stubs while server confirms exact rotated hand.
+      const nextPlayers = state.players.map((p) => ({ ...p, hand: [...p.hand], saidUno: false }));
+      const nextTurn = nextIndexFrom(state, actorIndex, 1);
+      return {
+        state: {
+          ...state,
+          players: nextPlayers,
+          pendingHandRotation: undefined,
+          unoPendingPlayerId: undefined,
+          turnIndex: nextTurn,
+          lastAction: `${state.players[actorIndex].name} rotated hands around the table.`,
+        },
+      };
+    }
+
+    case "skip_hand_rotation": {
+      return skipHandRotation(state, playerId);
+    }
+
     case "draw": {
       if (!canDraw(state, playerId)) return { error: "You cannot draw right now." };
       if (!masked) {
@@ -143,6 +296,7 @@ export function predictOptimisticAction(
         nextPlayers[actorIndex].saidUno = false;
         const nextTurn = nextIndexFrom(state, state.turnIndex, 1);
         return {
+          maskedPendingDraw: true,
           state: {
             ...state,
             players: nextPlayers,
@@ -152,16 +306,16 @@ export function predictOptimisticAction(
             drawnCardId: undefined,
             forcedCardId: undefined,
             turnIndex: nextTurn,
-            lastAction: `${actor.name} drew ${penalty} penalty card${penalty === 1 ? "" : "s"}.`,
+            lastAction: `${actor.name} drawing ${penalty} penalty card${penalty === 1 ? "" : "s"}...`,
           },
         };
       }
 
-      // Single/until-playable draw: append a face-down pending card back immediately (<50 ms) until server reveals the real card.
-      const drawnStub = hiddenCards(`${playerId}-opt-draw-${Date.now()}`, 1)[0];
-      nextPlayers[actorIndex].hand.push(drawnStub);
+      // Masked online draw: NEVER append fake 'hidden-' UNO card-backs into the local player's hand.
+      // Preserve hand cleanly until the authoritative server response delivers the actual revealed card.
       nextPlayers[actorIndex].saidUno = false;
       return {
+        maskedPendingDraw: true,
         state: {
           ...state,
           players: nextPlayers,
@@ -193,26 +347,29 @@ function mergeVisibleBroadcastHand(
   existingHand: Card[],
   playerId: string,
   targetCount: number,
-  sevenZeroActiveSwap: boolean,
+  handChangedOnServer: boolean,
   playedCardsDelta: Card[],
+  isViewer: boolean,
   version: number,
 ): Card[] {
-  if (sevenZeroActiveSwap) {
-    return hiddenCards(`${playerId}-sync-${version}`, targetCount);
+  if (handChangedOnServer) {
+    // Keep viewer's current real cards briefly without showing fake UNO card-backs until /api/game/state resolves.
+    return isViewer ? existingHand : hiddenCards(`${playerId}-sync-${version}`, targetCount);
   }
   const playedIds = new Set(playedCardsDelta.map((card) => card.id));
-  const surviving = existingHand.filter((card) => !playedIds.has(card.id));
+  const surviving = dedupeCards(existingHand).filter((card) => !playedIds.has(card.id));
   if (surviving.length === targetCount) {
     return surviving;
   }
   if (surviving.length < targetCount) {
-    // Preserve known hand faces while showing unrevealed backs for newly drawn cards until /api/game/state arrives.
+    // Never inject fake hidden card-backs into the local viewer's hand; sync real faces via /api/game/state.
+    if (isViewer) return surviving;
     return [
       ...surviving,
       ...hiddenCards(`${playerId}-pending-${version}`, targetCount - surviving.length),
     ];
   }
-  return hiddenCards(`${playerId}-sync-${version}`, targetCount);
+  return isViewer ? surviving : hiddenCards(`${playerId}-sync-${version}`, targetCount);
 }
 
 /**
@@ -231,10 +388,10 @@ export function applyRoomBroadcastToState(
   const viewerMeta = event.players.find((player) => player.id === viewerId);
   const versionGap = event.version > currentVersion + 1;
   const selfCountChanged = !!viewerBefore && !!viewerMeta && viewerBefore.hand.length !== viewerMeta.cardCount;
-  const sevenZeroActiveSwap =
-    event.action === "play" &&
-    current.rules.sevenZero &&
-    event.playedCardsDelta.some((card) => card.kind === "number" && (card.value === 7 || card.value === 0));
+  const sevenZeroHandsShifted =
+    event.action === "choose_hand_swap" ||
+    event.action === "choose_hand_swap_target" ||
+    event.action === "confirm_hand_rotation";
   const ownIndex = current.players.findIndex((player) => player.id === viewerId);
   const partnerId = teamMode && current.players.length === 4 && ownIndex >= 0
     ? current.players[(ownIndex + 2) % 4]?.id
@@ -286,8 +443,9 @@ export function applyRoomBroadcastToState(
               existing.hand,
               existing.id,
               meta.cardCount,
-              sevenZeroActiveSwap,
+              sevenZeroHandsShifted,
               event.playedCardsDelta,
+              existing.id === viewerId,
               event.version,
             )
           : hiddenCards(existing.id, meta.cardCount),
@@ -303,7 +461,7 @@ export function applyRoomBroadcastToState(
     versionGap ||
     selfCountChanged ||
     partnerCountChanged ||
-    sevenZeroActiveSwap ||
+    sevenZeroHandsShifted ||
     adminAccess;
 
   const nextState: GameState = {
@@ -318,6 +476,8 @@ export function applyRoomBroadcastToState(
     pendingDraw: event.pendingDraw,
     pendingKind: event.pendingKind,
     pendingColorSelection: event.pendingColorSelection,
+    pendingHandSwap: event.pendingHandSwap,
+    pendingHandRotation: event.pendingHandRotation,
     unoPendingPlayerId: event.unoPendingPlayerId,
     lastPlayerId: event.lastPlayerId,
     status: event.status,

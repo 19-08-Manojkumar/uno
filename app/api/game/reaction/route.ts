@@ -1,7 +1,10 @@
 import type { NextRequest } from "next/server";
 import { authorizeRequest, jsonError } from "../../../../lib/supabase-server";
-import { buildTableReactionBroadcast, publishRoomBroadcast, type TableReactionKind } from "../../../../lib/realtime-broadcast";
+import { buildTableReactionBroadcast, publishRoomBroadcast, sanitizeReactionContent, type TableReactionKind } from "../../../../lib/realtime-broadcast";
 import { normalizePlayerAvatar } from "../../../../lib/player-profile";
+
+const REACTION_COOLDOWN_MS = 380;
+const recentReactionByMember = new Map<string, number>();
 
 type ReactionBody = {
   roomId?: string;
@@ -22,11 +25,18 @@ export async function POST(request: NextRequest) {
 
   const body = (await request.json().catch(() => ({}))) as ReactionBody;
   const roomId = typeof body.roomId === "string" ? body.roomId.trim() : "";
-  const content = typeof body.content === "string" ? body.content.trim() : "";
+  const content = typeof body.content === "string" ? sanitizeReactionContent(body.content, 32) : "";
   const kind = body.kind;
 
   if (!roomId || !content || (kind !== "emoji" && kind !== "sticker" && kind !== "text")) {
     return jsonError("Invalid table reaction payload.", 400);
+  }
+
+  const rateKey = `${roomId}:${auth.user.id}`;
+  const now = Date.now();
+  const prevAt = recentReactionByMember.get(rateKey) ?? 0;
+  if (now - prevAt < REACTION_COOLDOWN_MS) {
+    return jsonError("Slow down slightly before sending another message.", 429);
   }
 
   const [{ data: membership, error: memberError }, { data: profileRow }] = await Promise.all([
@@ -45,6 +55,11 @@ export async function POST(request: NextRequest) {
 
   if (memberError) return jsonError(memberError.message, 500);
   if (!membership) return jsonError("You are not in this room.", 403);
+
+  if (recentReactionByMember.size >= 512) {
+    recentReactionByMember.clear();
+  }
+  recentReactionByMember.set(rateKey, now);
 
   const actorName = typeof profileRow?.username === "string" && profileRow.username.trim().length >= 2
     ? profileRow.username.trim()

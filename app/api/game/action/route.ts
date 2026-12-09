@@ -11,10 +11,14 @@ import {
   canEndTurn,
   canPlay,
   chooseColor,
+  chooseHandSwapTarget,
+  confirmHandRotation,
   declareUno,
   drawCards,
   endTurn,
+  keepHand,
   playCard,
+  skipHandRotation,
   timeoutTurn,
   type Color,
   type GameState,
@@ -26,9 +30,22 @@ type ActionBody = {
   sessionId?: string;
   version?: number;
   actionId?: string;
-  action?: "draw" | "play" | "choose_color" | "end_turn" | "declare_uno" | "timeout" | "admin_pick";
+  action?:
+    | "draw"
+    | "play"
+    | "choose_color"
+    | "choose_hand_swap"
+    | "choose_hand_swap_target"
+    | "keep_hand"
+    | "confirm_hand_rotation"
+    | "skip_hand_rotation"
+    | "end_turn"
+    | "declare_uno"
+    | "timeout"
+    | "admin_pick";
   cardId?: string;
   color?: Exclude<Color, "wild">;
+  targetPlayerId?: string;
 };
 
 type ActionContextRow = {
@@ -168,6 +185,32 @@ export async function POST(request: NextRequest) {
       next = chooseColor(current, playerId, body.color);
       if (next === current) return jsonError("There is no color choice waiting for you.", 409);
       break;
+    case "choose_hand_swap_target":
+    case "choose_hand_swap": {
+      if (!body.targetPlayerId) return jsonError("Choose another active player to swap hands with.", 400);
+      const result = chooseHandSwapTarget(current, playerId, body.targetPlayerId);
+      if (!result.state) return jsonError(result.error || "That hand swap cannot be completed.", 409);
+      next = result.state;
+      break;
+    }
+    case "keep_hand": {
+      const result = keepHand(current, playerId);
+      if (!result.state) return jsonError(result.error || "There is no hand swap waiting for you.", 409);
+      next = result.state;
+      break;
+    }
+    case "confirm_hand_rotation": {
+      const result = confirmHandRotation(current, playerId);
+      if (!result.state) return jsonError(result.error || "There is no hand rotation waiting for you.", 409);
+      next = result.state;
+      break;
+    }
+    case "skip_hand_rotation": {
+      const result = skipHandRotation(current, playerId);
+      if (!result.state) return jsonError(result.error || "There is no hand rotation waiting for you.", 409);
+      next = result.state;
+      break;
+    }
     case "end_turn":
       if (!canEndTurn(current, playerId)) return jsonError("You cannot end this turn yet.", 409);
       next = endTurn(current, playerId);

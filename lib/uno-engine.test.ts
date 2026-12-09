@@ -9,17 +9,22 @@ import {
   canEndTurn,
   canPlay,
   chooseColor,
+  chooseHandSwapTarget,
+  confirmHandRotation,
   declareUno,
   DEFAULT_RULES,
   displayCard,
   drawCards,
   endTurn,
+  getEligibleSwapTargets,
   getRotationInfo,
+  keepHand,
   makeDeck,
   MAX_PLAYERS,
   MERCY_HAND_LIMIT,
   playCard,
   roomCode,
+  skipHandRotation,
   startGame,
   timeoutTurn,
   validatePlay,
@@ -36,10 +41,12 @@ import {
   applyOnlinePresenceToPlayers,
   applyRoomBroadcastToState,
   classifyBroadcastEvent,
+  filterActiveDrawFlights,
+  planDrawFlights,
   predictOptimisticAction,
   shouldApplySyncSnapshot,
 } from "./optimistic-uno";
-import { buildRoomActionBroadcast, buildRoomStartBroadcast, buildTableReactionBroadcast, isTableReactionBroadcast, roomChannelName } from "./realtime-broadcast";
+import { buildRoomActionBroadcast, buildRoomStartBroadcast, buildTableReactionBroadcast, isTableReactionBroadcast, roomChannelName, sanitizeReactionContent } from "./realtime-broadcast";
 import { generateRandomProfile, PLAYER_AVATARS, resolveStoredProfile } from "./player-profile";
 import { buildSiteMetadata, buildStructuredDataJsonLd, DEFAULT_SITE_URL, getSiteUrl, SITE_NAME } from "./site-seo";
 import { findTableSticker, TABLE_QUICK_EMOJIS, TABLE_STICKERS } from "./table-reactions";
@@ -457,7 +464,7 @@ describe("UNO engine and table rules", () => {
   it("uses the same turn and card legality for a human or AI seat", () => {
     const game = table({
       humanHand: [card("human-red-4", "red", "number", 4), card("human-spare", "blue", "number", 7)],
-      botHand: [card("bot-red-5", "red", "number", 5)],
+      botHand: [card("bot-red-5", "red", "number", 5), card("bot-spare", "yellow", "number", 2)],
     });
     expect(playCard(game, "bot-red-5", undefined, "bot").error).toContain("not your turn");
     const humanMove = playCard(game, "human-red-4", undefined, "human").state!;
@@ -604,7 +611,7 @@ describe("UNO engine and table rules", () => {
     expect(won.players[0].placement).toBe(1);
   });
 
-  it("skips eliminated seats when applying 7 hand swaps", () => {
+  it("excludes eliminated seats from 7 hand-swap decisions and preserves turns until resolved", () => {
     const seven = card("h-red-7", "red", "number", 7);
     const guestCard = card("guest-only", "blue", "number", 6);
     const game = table({
@@ -616,12 +623,23 @@ describe("UNO engine and table rules", () => {
     });
     game.players[1].eliminated = true;
     game.players[1].placement = 4;
+    game.players[1].hand = [];
     game.players[3].hand = [card("r-1", "red", "number", 8)];
 
     const afterSeven = playCard(game, seven.id, undefined, "human").state!;
-    expect(afterSeven.players[0].hand.some((c) => c.id === guestCard.id)).toBe(true);
-    expect(afterSeven.players[2].hand.some((c) => c.id === "h-keep")).toBe(true);
-    expect(activePlayer(afterSeven).id).toBe("guest");
+    expect(afterSeven.pendingHandSwap).toEqual({ playerId: "human", cardId: seven.id });
+    expect(activePlayer(afterSeven).id).toBe("human");
+    expect(getEligibleSwapTargets(afterSeven, "human").map((p) => p.id)).toEqual(["guest", "rally"]);
+
+    const rejectedEliminated = chooseHandSwapTarget(afterSeven, "human", "bot");
+    expect(rejectedEliminated.state).toBeUndefined();
+    expect(rejectedEliminated.error).toContain("eliminated");
+
+    const swapped = chooseHandSwapTarget(afterSeven, "human", "guest").state!;
+    expect(swapped.pendingHandSwap).toBeUndefined();
+    expect(swapped.players[0].hand.some((c) => c.id === guestCard.id)).toBe(true);
+    expect(swapped.players[2].hand.some((c) => c.id === "h-keep")).toBe(true);
+    expect(activePlayer(swapped).id).toBe("guest");
   });
 
   it("forces the next player to draw until getting the chosen color for Wild Pick", () => {
@@ -843,11 +861,53 @@ describe("UNO engine and table rules", () => {
     expect(afterPickColor.players[1].eliminated).not.toBe(true);
     expect(activePlayer(afterPickColor).id).toBe("guest");
 
-    // 7 swap on masked deck removes played 7 cleanly without putting 'hidden-' cards in user hand.
+    // Masked single draw keeps local hand free of fake 'hidden-' UNO card-backs until server reveals the real card.
+    const classicMasked = { ...masked, rules: { ...masked.rules, drawUntilPlayable: false } };
+    const singleDrawPred = predictOptimisticAction(classicMasked, "human", "draw");
+    expect(singleDrawPred.maskedPendingDraw).toBe(true);
+    expect(singleDrawPred.state!.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
+    expect(singleDrawPred.state!.players[0].hand.map((c) => c.id)).toEqual([redSeven.id, wildPick.id, keepGreen.id]);
+
+    // Non-final 7 on masked deck sets pendingHandSwap without modifying cards or leaking 'hidden-' stubs.
     const afterSeven = predictOptimisticAction(masked, "human", "play", { cardId: redSeven.id }).state!;
+    expect(afterSeven.pendingHandSwap).toEqual({ playerId: "human", cardId: redSeven.id });
     expect(afterSeven.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
     expect(afterSeven.players[0].hand.map((c) => c.id)).toEqual([wildPick.id, keepGreen.id]);
-    expect(activePlayer(afterSeven).id).toBe("bot");
+    expect(activePlayer(afterSeven).id).toBe("human");
+
+    const afterKeep = predictOptimisticAction(afterSeven, "human", "keep_hand").state!;
+    expect(afterKeep.pendingHandSwap).toBeUndefined();
+    expect(activePlayer(afterKeep).id).toBe("bot");
+
+    const afterSwapPred = predictOptimisticAction(afterSeven, "human", "choose_hand_swap", { targetPlayerId: "guest" }).state!;
+    expect(afterSwapPred.pendingHandSwap).toBeUndefined();
+    expect(afterSwapPred.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
+    expect(activePlayer(afterSwapPred).id).toBe("bot");
+
+    const redZero = card("h-red-0", "red", "number", 0);
+    const zeroMasked = playerGameView(
+      table({
+        count: 3,
+        color: "red",
+        rules: { sevenZero: true },
+        humanHand: [redZero, keepGreen],
+        botHand: [card("zb-1", "blue", "number", 5)],
+        guestHand: [card("zg-1", "green", "number", 6)],
+      }),
+      "human",
+      false,
+      false,
+    );
+    const afterZero = predictOptimisticAction(zeroMasked, "human", "play", { cardId: redZero.id }).state!;
+    expect(afterZero.pendingHandRotation).toEqual({ playerId: "human", cardId: redZero.id });
+    const afterRotatePred = predictOptimisticAction(afterZero, "human", "confirm_hand_rotation").state!;
+    expect(afterRotatePred.pendingHandRotation).toBeUndefined();
+    expect(afterRotatePred.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
+    expect(activePlayer(afterRotatePred).id).toBe("bot");
+    const afterSkipPred = predictOptimisticAction(afterZero, "human", "skip_hand_rotation").state!;
+    expect(afterSkipPred.pendingHandRotation).toBeUndefined();
+    expect(afterSkipPred.players[0].hand.map((c) => c.id)).toEqual([keepGreen.id]);
+    expect(activePlayer(afterSkipPred).id).toBe("bot");
   });
 
   it("builds card-safe room:{roomId} Broadcast payloads without exposing hands, drawPile, or internal action logs", () => {
@@ -1106,9 +1166,11 @@ describe("UNO engine and table rules", () => {
     const p1View = playerGameView(canonical, "p1", false, false);
     const drawPred = predictOptimisticAction(p1View, "p1", "draw");
     expect(drawPred.state).toBeDefined();
-    expect(drawPred.state!.players[0].hand).toHaveLength(2);
-    expect(drawPred.state!.players[0].hand[1].id.startsWith("hidden-")).toBe(true);
-    expect(canPlay(drawPred.state!.players[0].hand[1], drawPred.state!, "p1")).toBe(false);
+    expect(drawPred.maskedPendingDraw).toBe(true);
+    // Masked local draw keeps existing known card(s) without inserting fake UNO card-back stubs.
+    expect(drawPred.state!.players[0].hand).toHaveLength(1);
+    expect(drawPred.state!.players[0].hand.some((c) => c.id.startsWith("hidden-"))).toBe(false);
+    expect(drawPred.state!.drawPile).toHaveLength(1);
 
     // Duplicate & out-of-order broadcast classification.
     expect(classifyBroadcastEvent(5, 5)).toBe("duplicate");
@@ -1335,5 +1397,362 @@ describe("site SEO and metadata helpers", () => {
     expect(parsedSchema["@type"]).toBe("VideoGame");
     expect(parsedSchema.name).toBe(SITE_NAME);
     expect(parsedSchema.numberOfPlayers).toEqual({ "@type": "QuantitativeValue", minValue: 2, maxValue: 25 });
+  });
+});
+
+describe("7-0 explicit decisions, final-card wins, and public reaction sanitization", () => {
+  it("wins immediately on a final 7 or final 0 before evaluating swap/rotation effects", () => {
+    const finalSeven = card("final-red-7", "red", "number", 7);
+    const gameSeven = table({
+      count: 3,
+      color: "red",
+      rules: { sevenZero: true },
+      humanHand: [finalSeven],
+      botHand: [card("b1", "blue", "number", 2), card("b2", "green", "number", 3)],
+      guestHand: [card("g1", "yellow", "number", 5)],
+    });
+
+    const wonSeven = playCard(gameSeven, finalSeven.id, undefined, "human").state!;
+    expect(wonSeven.status).toBe("won");
+    expect(wonSeven.winnerId).toBe("human");
+    expect(wonSeven.pendingHandSwap).toBeUndefined();
+    expect(wonSeven.players[0].hand).toHaveLength(0);
+    expect(wonSeven.players[1].hand).toHaveLength(2);
+    expect(wonSeven.turnIndex).toBe(0);
+
+    const finalZero = card("final-blue-0", "blue", "number", 0);
+    const gameZero = table({
+      count: 3,
+      color: "blue",
+      rules: { sevenZero: true },
+      humanHand: [finalZero],
+      botHand: [card("b3", "yellow", "number", 4)],
+      guestHand: [card("g2", "green", "number", 8), card("g3", "red", "number", 9)],
+    });
+
+    const wonZero = playCard(gameZero, finalZero.id, undefined, "human").state!;
+    expect(wonZero.status).toBe("won");
+    expect(wonZero.winnerId).toBe("human");
+    expect(wonZero.pendingHandRotation).toBeUndefined();
+    expect(wonZero.players[0].hand).toHaveLength(0);
+    expect(wonZero.players[1].hand.map((c) => c.id)).toEqual(["b3"]);
+    expect(wonZero.turnIndex).toBe(0);
+  });
+
+  it("supports non-final 7 with swap or keep-hand, and blocks plays/draws while pending", () => {
+    const seven = card("r-7", "red", "number", 7);
+    const humanKeep = card("h-keep", "yellow", "number", 3);
+    const botCard = card("b-only", "green", "number", 9);
+    const guestCard = card("g-only", "blue", "number", 4);
+    const game = table({
+      count: 3,
+      color: "red",
+      rules: { sevenZero: true },
+      humanHand: [seven, humanKeep],
+      botHand: [botCard],
+      guestHand: [guestCard],
+    });
+
+    const pending = playCard(game, seven.id, undefined, "human").state!;
+    expect(pending.status).toBe("playing");
+    expect(pending.pendingHandSwap).toEqual({ playerId: "human", cardId: seven.id });
+    expect(activePlayer(pending).id).toBe("human");
+    expect(validatePlay(pending, "human", humanKeep.id).valid).toBe(false);
+    expect(canDraw(pending, "human")).toBe(false);
+
+    // Wrong player cannot resolve decision
+    expect(chooseHandSwapTarget(pending, "bot", "guest").state).toBeUndefined();
+    expect(keepHand(pending, "bot").state).toBeUndefined();
+
+    // Option A: Keep hand
+    const kept = keepHand(pending, "human").state!;
+    expect(kept.pendingHandSwap).toBeUndefined();
+    expect(kept.players[0].hand.map((c) => c.id)).toEqual([humanKeep.id]);
+    expect(activePlayer(kept).id).toBe("bot");
+
+    // Option B: Swap with chosen active player
+    const swapped = chooseHandSwapTarget(pending, "human", "guest").state!;
+    expect(swapped.pendingHandSwap).toBeUndefined();
+    expect(swapped.players[0].hand.map((c) => c.id)).toEqual([guestCard.id]);
+    expect(swapped.players[2].hand.map((c) => c.id)).toEqual([humanKeep.id]);
+    expect(activePlayer(swapped).id).toBe("bot");
+  });
+
+  it("supports non-final 0 rotation (CW & CCW skipping eliminated) and skip-rotation", () => {
+    const zero = card("r-0", "red", "number", 0);
+    const hKeep = card("h-keep", "red", "number", 2);
+    const gOnly = card("g-only", "blue", "number", 5);
+    const p3Only = card("p3-only", "yellow", "number", 8);
+    const game = table({
+      count: 4,
+      color: "red",
+      rules: { sevenZero: true },
+      humanHand: [zero, hKeep],
+      guestHand: [gOnly],
+    });
+    game.players[1].eliminated = true;
+    game.players[1].placement = 4;
+    game.players[1].hand = [];
+    game.players[3].hand = [p3Only];
+
+    const pending = playCard(game, zero.id, undefined, "human").state!;
+    expect(pending.pendingHandRotation).toEqual({ playerId: "human", cardId: zero.id });
+    expect(activePlayer(pending).id).toBe("human");
+
+    // Skip rotation leaves all hands unchanged
+    const skipped = skipHandRotation(pending, "human").state!;
+    expect(skipped.pendingHandRotation).toBeUndefined();
+    expect(skipped.players[0].hand.map((c) => c.id)).toEqual([hKeep.id]);
+    expect(skipped.players[2].hand.map((c) => c.id)).toEqual([gOnly.id]);
+    expect(activePlayer(skipped).id).toBe("guest");
+
+    // Confirm rotation clockwise (skipping eliminated bot)
+    const rotatedCw = confirmHandRotation(pending, "human").state!;
+    expect(rotatedCw.pendingHandRotation).toBeUndefined();
+    expect(rotatedCw.players[1].eliminated).toBe(true);
+    expect(rotatedCw.players[1].hand).toHaveLength(0);
+    expect(rotatedCw.players[2].hand.map((c) => c.id)).toEqual([hKeep.id]);
+    expect(rotatedCw.players[3].hand.map((c) => c.id)).toEqual([gOnly.id]);
+    expect(rotatedCw.players[0].hand.map((c) => c.id)).toEqual([p3Only.id]);
+    expect(activePlayer(rotatedCw).id).toBe("guest");
+
+    // Confirm rotation counterclockwise
+    const pendingCcw = { ...pending, direction: -1 as const };
+    const rotatedCcw = confirmHandRotation(pendingCcw, "human").state!;
+    expect(rotatedCcw.players[3].hand.map((c) => c.id)).toEqual([hKeep.id]);
+    expect(rotatedCcw.players[2].hand.map((c) => c.id)).toEqual([p3Only.id]);
+    expect(rotatedCcw.players[0].hand.map((c) => c.id)).toEqual([gOnly.id]);
+    expect(activePlayer(rotatedCcw).id).toBe("rally");
+
+    // Timeout safely resolves pending 7/0 decision
+    const timedOutZero = timeoutTurn(pending, "human");
+    expect(timedOutZero.pendingHandRotation).toBeUndefined();
+    expect(activePlayer(timedOutZero).id).toBe("guest");
+  });
+
+  it("sanitizes profile reaction messages and broadcasts pending 7/0 state safely", () => {
+    expect(sanitizeReactionContent("  <b>Hi</b>   there!\n  ", 32)).toBe("Hi there!");
+    expect(sanitizeReactionContent("x".repeat(50), 32)).toHaveLength(32);
+
+    const malformed = isTableReactionBroadcast({ type: "table_reaction", roomId: "", content: "Hi", actorId: "p1", actorName: "A", actorAvatar: "U", kind: "text", reactionId: "r1", createdAt: 1 });
+    expect(malformed).toBe(false);
+
+    const canonical = table({
+      count: 3,
+      color: "red",
+      rules: { sevenZero: true },
+      humanHand: [card("h-r7", "red", "number", 7), card("h-g2", "green", "number", 2)],
+      botHand: [card("b-y5", "yellow", "number", 5)],
+      guestHand: [card("g-b9", "blue", "number", 9)],
+    });
+    const pendingSwap = playCard(canonical, "h-r7", undefined, "human").state!;
+    const botViewBefore = playerGameView(canonical, "bot", false, false);
+    const broadcast = buildRoomActionBroadcast({
+      roomId: "room-70",
+      sessionId: "sess-70",
+      version: 2,
+      turnStartedAt: new Date().toISOString(),
+      actorId: "human",
+      action: "play",
+      beforeHistoryLength: canonical.playedHistory.length,
+      nextState: pendingSwap,
+    });
+    expect(broadcast.pendingHandSwap).toEqual({ playerId: "human", cardId: "h-r7" });
+
+    const botApplied = applyRoomBroadcastToState(botViewBefore, "bot", broadcast, 1, false, false);
+    expect(botApplied.state.pendingHandSwap).toEqual({ playerId: "human", cardId: "h-r7" });
+    expect(botApplied.state.players[1].hand.map((c) => c.id)).toEqual(["b-y5"]);
+  });
+});
+
+describe("draw-stacking escalation rules and multi-card draw flight planning", () => {
+  it("allows +2, Wild +4, Wild +6, and Wild +10 to stack on +2 while rejecting non-stack cards", () => {
+    const yellowPlus2 = card("y-draw2", "yellow", "draw2");
+    const bluePlus2 = card("b-draw2", "blue", "draw2");
+    const wildPlus4 = card("w-plus4", "wild", "wild4");
+    const wildPlus6 = card("w-plus6", "wild", "draw6");
+    const wildPlus10 = card("w-plus10", "wild", "draw10");
+    const normalNum = card("y-5", "yellow", "number", 5);
+    const skipCard = card("y-skip", "yellow", "skip");
+    const reverseCard = card("y-rev", "yellow", "reverse");
+    const plainWild = card("plain-wild", "wild", "wild");
+
+    const base = table({
+      count: 3,
+      color: "yellow",
+      rules: { stacking: true, stackWild4: false, draw6: true, draw10: true },
+      humanHand: [yellowPlus2, card("h-keep", "red", "number", 1)],
+      botHand: [normalNum, skipCard, reverseCard, plainWild, bluePlus2, wildPlus4, wildPlus6, wildPlus10],
+      guestHand: [card("g-1", "green", "number", 2), card("g-2", "red", "number", 9)],
+      drawPile: Array.from({ length: 28 }, (_, idx) => card(`pile-${idx}`, "red", "number", idx % 10)),
+    });
+
+    const afterPlus2 = playCard(base, yellowPlus2.id, undefined, "human").state!;
+    expect(afterPlus2.pendingDraw).toBe(2);
+    expect(afterPlus2.pendingKind).toBe("draw2");
+    expect(activePlayer(afterPlus2).id).toBe("bot");
+
+    // Non-stacking cards are invalid against an active +2 penalty
+    for (const invalid of [normalNum, skipCard, reverseCard, plainWild]) {
+      expect(canPlay(invalid, afterPlus2, "bot")).toBe(false);
+      expect(validatePlay(afterPlus2, "bot", invalid.id).valid).toBe(false);
+    }
+
+    // +2, Wild +4, Wild +6, and Wild +10 are all legal answers on +2
+    for (const legalStack of [bluePlus2, wildPlus4, wildPlus6, wildPlus10]) {
+      expect(canPlay(legalStack, afterPlus2, "bot")).toBe(true);
+    }
+
+    // +2 on +2 -> pendingDraw = 4
+    const twoOnTwo = playCard(afterPlus2, bluePlus2.id, undefined, "bot").state!;
+    expect(twoOnTwo.pendingDraw).toBe(4);
+    expect(twoOnTwo.pendingKind).toBe("draw2");
+    expect(activePlayer(twoOnTwo).id).toBe("guest");
+
+    // Wild +4 on +2 -> pendingDraw = 6, pendingKind = "wild4", preserves direction & passes turn
+    const pick4 = playCard(afterPlus2, wildPlus4.id, undefined, "bot").state!;
+    const fourOnTwo = chooseColor(pick4, "bot", "blue");
+    expect(fourOnTwo.pendingDraw).toBe(6);
+    expect(fourOnTwo.pendingKind).toBe("wild4");
+    expect(fourOnTwo.currentColor).toBe("blue");
+    expect(fourOnTwo.direction).toBe(1);
+    expect(activePlayer(fourOnTwo).id).toBe("guest");
+
+    // Wild +6 on +2 -> pendingDraw = 8, pendingKind = "draw6"
+    const pick6 = playCard(afterPlus2, wildPlus6.id, undefined, "bot").state!;
+    const sixOnTwo = chooseColor(pick6, "bot", "green");
+    expect(sixOnTwo.pendingDraw).toBe(8);
+    expect(sixOnTwo.pendingKind).toBe("draw6");
+    expect(activePlayer(sixOnTwo).id).toBe("guest");
+
+    // Wild +10 on +2 -> pendingDraw = 12, pendingKind = "draw10", and drawing complete stack yields exact 12 cards
+    const pick10 = playCard(afterPlus2, wildPlus10.id, undefined, "bot").state!;
+    const tenOnTwo = chooseColor(pick10, "bot", "red");
+    expect(tenOnTwo.pendingDraw).toBe(12);
+    expect(tenOnTwo.pendingKind).toBe("draw10");
+
+    const guestDrawsAll = drawCards(tenOnTwo, 1, "guest");
+    expect(guestDrawsAll.pendingDraw).toBe(0);
+    expect(guestDrawsAll.pendingKind).toBeUndefined();
+    expect(guestDrawsAll.players[2].hand).toHaveLength(14);
+    expect(new Set(guestDrawsAll.players[2].hand.map((c) => c.id)).size).toBe(14);
+    expect(activePlayer(guestDrawsAll).id).toBe("human");
+
+    // Optimistic client prediction matches engine stacking results cleanly on masked decks
+    const maskedAfterPlus2 = playerGameView(afterPlus2, "bot", false, false);
+    const optPlay6 = predictOptimisticAction(maskedAfterPlus2, "bot", "play", { cardId: wildPlus6.id }).state!;
+    const optColor6 = predictOptimisticAction(optPlay6, "bot", "choose_color", { color: "yellow" }).state!;
+    expect(optColor6.pendingDraw).toBe(8);
+    expect(optColor6.pendingKind).toBe("draw6");
+    expect(optColor6.currentColor).toBe("yellow");
+    expect(activePlayer(optColor6).id).toBe("guest");
+
+    // Rejects weaker +2 when active stack is +4
+    expect(canPlay(card("r-draw2", "red", "draw2"), fourOnTwo, "guest")).toBe(false);
+
+    // Two-player reversed direction is preserved while stacking
+    const twoPlayer = {
+      ...table({
+        count: 2,
+        color: "yellow",
+        rules: { stacking: true, stackWild4: true, draw6: true, draw10: true },
+        humanHand: [yellowPlus2, card("h2", "red", "number", 3)],
+        botHand: [wildPlus4, card("b2", "green", "number", 4)],
+      }),
+      direction: -1 as const,
+    };
+    const tp1 = playCard(twoPlayer, yellowPlus2.id, undefined, "human").state!;
+    const tp2 = chooseColor(playCard(tp1, wildPlus4.id, undefined, "bot").state!, "bot", "red");
+    expect(tp2.direction).toBe(-1);
+    expect(tp2.pendingDraw).toBe(6);
+    expect(activePlayer(tp2).id).toBe("human");
+
+    // Drawing a stack past MERCY_HAND_LIMIT knocks the player out cleanly
+    const nearLimit = table({
+      count: 3,
+      color: "red",
+      rules: { stacking: true, draw10: true },
+      humanHand: Array.from({ length: 18 }, (_, i) => card(`hl-${i}`, "blue", "number", i % 10)),
+      botHand: [card("b-keep", "red", "number", 2)],
+      guestHand: [card("g-keep", "green", "number", 4)],
+      drawPile: Array.from({ length: 12 }, (_, i) => card(`dp-${i}`, "yellow", "number", i % 10)),
+    });
+    nearLimit.pendingDraw = 10;
+    nearLimit.pendingKind = "draw10";
+    const mercyOut = drawCards(nearLimit, 1, "human");
+    expect(mercyOut.players[0].eliminated).toBe(true);
+    expect(mercyOut.players[0].hand).toHaveLength(0);
+    expect(mercyOut.pendingDraw).toBe(0);
+  });
+
+  it("plans staggered draw flights for 4/6/10 cards with exact targets, privacy, no duplicates, and elimination stop", () => {
+    const roster = Array.from({ length: 6 }, (_, idx) => ({
+      id: `p-${idx + 1}`,
+      name: `Seat${idx + 1}`,
+      avatar: PLAYER_AVATARS[idx % PLAYER_AVATARS.length],
+    }));
+    const beforeLarge = startGame(roster, 2);
+    const afterLarge = {
+      ...beforeLarge,
+      players: beforeLarge.players.map((p, idx) =>
+        idx === 3
+          ? {
+              ...p,
+              hand: [
+                ...p.hand,
+                ...Array.from({ length: 10 }, (_, k) => card(`hidden-p-4-draw-${k}`, "wild", "wild")),
+              ],
+            }
+          : idx === 0
+            ? {
+                ...p,
+                hand: [
+                  ...p.hand,
+                  card("self-real-1", "red", "number", 4),
+                  card("self-real-2", "blue", "number", 8),
+                  card("self-real-3", "green", "skip"),
+                  card("self-real-4", "yellow", "reverse"),
+                  card("self-real-4", "yellow", "reverse"), // duplicate check
+                  card("hidden-self-leak", "wild", "wild"), // privacy check
+                ],
+              }
+            : p,
+      ),
+    };
+
+    const flights = planDrawFlights(beforeLarge, afterLarge, "p-1", 0, 80);
+    const selfFlights = flights.filter((f) => f.targetId === "p-1");
+    const oppFlights = flights.filter((f) => f.targetId === "p-4");
+
+    // Local self only receives non-hidden real cards without duplicates
+    expect(selfFlights).toHaveLength(4);
+    expect(selfFlights.every((f) => f.targetKind === "self" && f.showFace === true)).toBe(true);
+    expect(selfFlights.map((f) => f.card.id)).toEqual(["self-real-1", "self-real-2", "self-real-3", "self-real-4"]);
+    expect(selfFlights.map((f) => f.delaySec)).toEqual([0, 0.08, 0.16, 0.24]);
+
+    // Large-table opponent uses large-roster target and never reveals card faces
+    expect(oppFlights).toHaveLength(10);
+    expect(oppFlights.every((f) => f.targetKind === "large-roster" && f.showFace === false && f.totalCount === 10)).toBe(true);
+
+    // LargeTableRoster renders target tile attributes and +10 badge cleanly
+    const html = renderToStaticMarkup(
+      React.createElement(LargeTableRoster, {
+        game: playerGameView(afterLarge, "p-1"),
+        localPlayerId: "p-1",
+        rotation: getRotationInfo(afterLarge, "p-1"),
+        drawingCounts: { "p-4": 10 },
+      }),
+    );
+    expect(html).toContain('data-player-tile-id="p-4"');
+    expect(html).toContain("is-drawing");
+    expect(html).toContain("+10");
+
+    // Eliminating p-4 immediately stops active flights targeting p-4
+    const afterElim = {
+      ...afterLarge,
+      players: afterLarge.players.map((p, idx) => (idx === 3 ? { ...p, eliminated: true, hand: [] } : p)),
+    };
+    expect(filterActiveDrawFlights(flights, afterElim).some((f) => f.targetId === "p-4")).toBe(false);
+    expect(planDrawFlights(beforeLarge, afterElim, "p-1").some((f) => f.targetId === "p-4")).toBe(false);
   });
 });

@@ -67,6 +67,8 @@ export type GameState = {
   pendingDraw: number;
   pendingKind?: CardKind;
   pendingColorSelection?: { playerId: string; cardId: string };
+  pendingHandSwap?: { playerId: string; cardId: string };
+  pendingHandRotation?: { playerId: string; cardId: string };
   pendingWinnerId?: string;
   /** A drawn playable card is the only card that may be played this turn. */
   drawnCardId?: string;
@@ -328,22 +330,36 @@ function cardEnabled(card: Card, rules: HouseRules): boolean {
   return true;
 }
 
+function penaltyForKind(kind?: CardKind): number {
+  if (kind === "draw2") return 2;
+  if (kind === "draw4" || kind === "wild4") return 4;
+  if (kind === "draw6") return 6;
+  if (kind === "draw10") return 10;
+  return 0;
+}
+
 function drawKindFamily(kind: CardKind): CardKind {
   return kind === "draw4" || kind === "wild4" ? "draw4" : kind;
 }
 
 function canStack(card: Card, state: GameState): boolean {
   if (!state.rules.stacking || !isDrawCard(card)) return false;
-  const pendingKind = state.pendingKind ?? "draw2";
-  if (drawKindFamily(pendingKind) === "draw4" || drawKindFamily(card.kind) === "draw4") {
-    return state.rules.stackWild4 && drawKindFamily(card.kind) === drawKindFamily(pendingKind);
+  const incoming = penaltyForKind(card.kind);
+  const current = penaltyForKind(state.pendingKind ?? "draw2");
+  if (incoming <= 0 || current <= 0 || incoming < current) return false;
+  if (current === 4 && incoming === 4) {
+    return state.rules.stackWild4;
   }
-  return card.kind === pendingKind;
+  return true;
+}
+
+function hasPendingDecision(state: GameState): boolean {
+  return Boolean(state.pendingColorSelection || state.pendingHandSwap || state.pendingHandRotation);
 }
 
 function canMatchCard(card: Card, state: GameState): boolean {
   if (card.id.startsWith("hidden-")) return false;
-  if (state.status !== "playing" || state.pendingColorSelection || !cardEnabled(card, state.rules)) return false;
+  if (state.status !== "playing" || hasPendingDecision(state) || !cardEnabled(card, state.rules)) return false;
   if (state.forcedCardId && card.id !== state.forcedCardId) return false;
   if (state.drawnCardId && card.id !== state.drawnCardId) return false;
   if (state.pendingDraw > 0) return canStack(card, state);
@@ -360,13 +376,15 @@ function canMatchCard(card: Card, state: GameState): boolean {
 export function validatePlay(state: GameState, playerId: string, cardId: string): PlayValidation {
   if (state.status !== "playing") return { valid: false, error: "This round is already over." };
   if (state.pendingColorSelection) return { valid: false, error: "Choose a color before the next action." };
+  if (state.pendingHandSwap) return { valid: false, error: "Choose a player to swap hands with or keep your hand first." };
+  if (state.pendingHandRotation) return { valid: false, error: "Confirm whether to rotate hands around the table first." };
   const player = activePlayer(state);
   if (!player || player.eliminated || player.id !== playerId) return { valid: false, error: "It is not your turn." };
   const card = player.hand.find((item) => item.id === cardId);
   if (!card) return { valid: false, error: "That card is not in your hand." };
   if (!canMatchCard(card, state)) {
     if (state.pendingDraw > 0) {
-      return { valid: false, error: `Stack a matching ${displayCard({ ...card, kind: state.pendingKind || "draw2" })} or draw ${state.pendingDraw}.` };
+      return { valid: false, error: `Stack a valid draw card (+2/+4/+6/+10) or draw ${state.pendingDraw}.` };
     }
     return { valid: false, error: "Match the active color, number, or symbol." };
   }
@@ -406,6 +424,8 @@ function cloneState(state: GameState): GameState {
     discardPile: [...state.discardPile],
     playedHistory: [...state.playedHistory],
     pendingColorSelection: state.pendingColorSelection ? { ...state.pendingColorSelection } : undefined,
+    pendingHandSwap: state.pendingHandSwap ? { ...state.pendingHandSwap } : undefined,
+    pendingHandRotation: state.pendingHandRotation ? { ...state.pendingHandRotation } : undefined,
     adminPlayerIds: state.adminPlayerIds ? [...state.adminPlayerIds] : undefined,
     recentActionIds: state.recentActionIds ? state.recentActionIds.map((entry) => ({ ...entry })) : undefined,
   };
@@ -463,7 +483,7 @@ function enforceUnoCall(next: GameState): string {
 function canDrawState(state: GameState, playerId: string): boolean {
   const active = activePlayer(state);
   if (state.status !== "playing" || !active || active.eliminated || active.id !== playerId ||
-    state.pendingColorSelection || state.forcedCardId || state.drawnCardId) return false;
+    hasPendingDecision(state) || state.forcedCardId || state.drawnCardId) return false;
   if (state.pendingDraw > 0 || !state.rules.drawUntilPlayable) return true;
   const hand = active.hand;
   return !hand.some((held) => canMatchCard(held, state));
@@ -490,6 +510,8 @@ function finishWinner(state: GameState, winnerId?: string): GameState {
     pendingDraw: 0,
     pendingKind: undefined,
     pendingColorSelection: undefined,
+    pendingHandSwap: undefined,
+    pendingHandRotation: undefined,
     drawnCardId: undefined,
     forcedCardId: undefined,
     lastAction: `${winner.name} wins the round!`,
@@ -511,40 +533,45 @@ function finalizeAfterEliminations(next: GameState, note = ""): GameState {
   return next;
 }
 
-function applySevenZero(next: GameState, actorIndex: number, card: Card): void {
-  if (!next.rules.sevenZero || card.kind !== "number") return;
-  if (card.value === 7 && activePlayerCount(next) > 1) {
-    const targetIndex = nextIndexFrom(next, actorIndex, 1);
-    if (targetIndex !== actorIndex && !next.players[targetIndex]?.eliminated) {
-      [next.players[actorIndex].hand, next.players[targetIndex].hand] = [next.players[targetIndex].hand, next.players[actorIndex].hand];
-      next.players[actorIndex].saidUno = false;
-      next.players[targetIndex].saidUno = false;
-      next.lastAction += ` ${next.players[actorIndex].name} swapped hands with ${next.players[targetIndex].name}.`;
-    }
-  }
-  if (card.value === 0) {
-    const activeIndices = next.players
-      .map((player, idx) => ({ player, idx }))
-      .filter(({ player }) => !player.eliminated)
-      .map(({ idx }) => idx);
-    if (activeIndices.length > 1) {
-      const hands = activeIndices.map((idx) => next.players[idx].hand);
-      activeIndices.forEach((targetIdx, pos) => {
-        const sourcePos = (pos - next.direction + activeIndices.length) % activeIndices.length;
-        next.players[targetIdx].hand = hands[sourcePos];
-        next.players[targetIdx].saidUno = false;
-      });
-      next.lastAction += " Hands rotated around the table.";
-    }
-  }
+function activeNonEliminatedIndices(state: GameState): number[] {
+  return state.players
+    .map((player, idx) => ({ player, idx }))
+    .filter(({ player }) => !player.eliminated)
+    .map(({ idx }) => idx);
+}
+
+export function getEligibleSwapTargets(state: GameState, actorId: string): UnoPlayer[] {
+  return state.players.filter(
+    (player) => player.id !== actorId && !player.eliminated && player.hand.length > 0,
+  );
 }
 
 function resolveCardEffect(next: GameState, actorIndex: number, card: Card): GameState {
-  applySevenZero(next, actorIndex, card);
   const actorNow = next.players[actorIndex];
-  if (!actorNow.eliminated && actorNow.hand.length === 1 && !actorNow.saidUno) {
+
+  // Evaluate immediate empty-hand win BEFORE optional 7/0 effects (7 and 0 are never draw-stack cards).
+  if (actorNow && !actorNow.eliminated && actorNow.hand.length === 0 && !isDrawCard(card)) {
+    return finishWinner(next, actorNow.id);
+  }
+
+  if (actorNow && !actorNow.eliminated && actorNow.hand.length === 1 && !actorNow.saidUno) {
     next.unoPendingPlayerId = actorNow.id;
     actorNow.saidUno = false;
+  }
+
+  if (next.rules.sevenZero && card.kind === "number" && actorNow && !actorNow.eliminated && actorNow.hand.length > 0) {
+    if (card.value === 7 && getEligibleSwapTargets(next, actorNow.id).length > 0) {
+      next.pendingHandSwap = { playerId: actorNow.id, cardId: card.id };
+      next.turnIndex = actorIndex;
+      next.lastAction += ` Choose a player to swap hands with or keep your hand.`;
+      return finalizeAfterEliminations(next);
+    }
+    if (card.value === 0 && activeNonEliminatedIndices(next).length > 1) {
+      next.pendingHandRotation = { playerId: actorNow.id, cardId: card.id };
+      next.turnIndex = actorIndex;
+      next.lastAction += ` Choose whether to rotate hands or keep current hands.`;
+      return finalizeAfterEliminations(next);
+    }
   }
 
   if (card.kind === "reverse") {
@@ -590,8 +617,11 @@ function resolveCardEffect(next: GameState, actorIndex: number, card: Card): Gam
       if (mercyNote) return finalizeAfterEliminations(next, mercyNote);
     } else {
       const penalty = penaltyFor(card);
-      const canStackPenalty = next.rules.stacking && penalty > 0 &&
-        (drawKindFamily(card.kind) !== "draw4" || next.rules.stackWild4);
+      const isActiveStack = next.pendingDraw > 0;
+      const canStackPenalty = isActiveStack || (
+        next.rules.stacking && penalty > 0 &&
+        (drawKindFamily(card.kind) !== "draw4" || next.rules.stackWild4)
+      );
       if (canStackPenalty) {
         next.pendingDraw += penalty;
         next.pendingKind = card.kind;
@@ -711,9 +741,120 @@ export function chooseColor(
   return resolveCardEffect(next, actorIndex, card);
 }
 
+/** Resolves a pending 7 hand-swap by exchanging hands with a chosen active opponent. */
+export function chooseHandSwapTarget(
+  state: GameState,
+  playerId: string,
+  targetPlayerId: string,
+): { state?: GameState; error?: string } {
+  const pending = state.pendingHandSwap;
+  if (state.status !== "playing" || !pending) {
+    return { error: "There is no hand swap waiting right now." };
+  }
+  if (pending.playerId !== playerId) {
+    return { error: "Wait for your turn to choose a swap target." };
+  }
+  if (state.pendingColorSelection || state.pendingHandRotation) {
+    return { error: "Complete the active choice first." };
+  }
+  const actorIndex = state.players.findIndex((player) => player.id === playerId && !player.eliminated);
+  if (actorIndex < 0) return { error: "Only active players can swap hands." };
+  if (targetPlayerId === playerId) return { error: "Choose another active player or keep your hand." };
+
+  const targetIndex = state.players.findIndex((player) => player.id === targetPlayerId);
+  const target = targetIndex >= 0 ? state.players[targetIndex] : undefined;
+  if (!target || target.eliminated || target.hand.length === 0) {
+    return { error: "You cannot swap hands with an eliminated or inactive player." };
+  }
+
+  const next = cloneState(state);
+  next.pendingHandSwap = undefined;
+  const nextActor = next.players[actorIndex];
+  const nextTarget = next.players[targetIndex];
+  [nextActor.hand, nextTarget.hand] = [nextTarget.hand, nextActor.hand];
+  nextActor.saidUno = false;
+  nextTarget.saidUno = false;
+  if (next.unoPendingPlayerId === nextActor.id || next.unoPendingPlayerId === nextTarget.id) {
+    next.unoPendingPlayerId = undefined;
+  }
+  next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+  next.lastAction = `${nextActor.name} swapped hands with ${nextTarget.name}.`;
+  return { state: finalizeAfterEliminations(next) };
+}
+
+/** Resolves a pending 7 decision by keeping the current hand without swapping. */
+export function keepHand(state: GameState, playerId: string): { state?: GameState; error?: string } {
+  const pending = state.pendingHandSwap;
+  if (state.status !== "playing" || !pending) {
+    return { error: "There is no hand swap waiting right now." };
+  }
+  if (pending.playerId !== playerId) {
+    return { error: "Wait for your turn to finish this choice." };
+  }
+  const actorIndex = state.players.findIndex((player) => player.id === playerId && !player.eliminated);
+  if (actorIndex < 0) return { error: "Only active players can complete this choice." };
+
+  const next = cloneState(state);
+  next.pendingHandSwap = undefined;
+  next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+  next.lastAction = `${next.players[actorIndex].name} kept their hand.`;
+  return { state: finalizeAfterEliminations(next) };
+}
+
+/** Resolves a pending 0 decision by rotating all active non-eliminated hands in turn direction. */
+export function confirmHandRotation(state: GameState, playerId: string): { state?: GameState; error?: string } {
+  const pending = state.pendingHandRotation;
+  if (state.status !== "playing" || !pending) {
+    return { error: "There is no hand rotation waiting right now." };
+  }
+  if (pending.playerId !== playerId) {
+    return { error: "Wait for your turn to confirm table rotation." };
+  }
+  if (state.pendingColorSelection || state.pendingHandSwap) {
+    return { error: "Complete the active choice first." };
+  }
+  const actorIndex = state.players.findIndex((player) => player.id === playerId && !player.eliminated);
+  if (actorIndex < 0) return { error: "Only active players can rotate hands." };
+
+  const next = cloneState(state);
+  next.pendingHandRotation = undefined;
+  const activeIndices = activeNonEliminatedIndices(next);
+  if (activeIndices.length > 1) {
+    const hands = activeIndices.map((idx) => next.players[idx].hand);
+    activeIndices.forEach((targetIdx, pos) => {
+      const sourcePos = (pos - next.direction + activeIndices.length) % activeIndices.length;
+      next.players[targetIdx].hand = hands[sourcePos];
+      next.players[targetIdx].saidUno = false;
+    });
+    next.unoPendingPlayerId = undefined;
+  }
+  next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+  next.lastAction = `${next.players[actorIndex].name} rotated all active hands ${next.direction === 1 ? "clockwise" : "counterclockwise"}.`;
+  return { state: finalizeAfterEliminations(next) };
+}
+
+/** Resolves a pending 0 decision by skipping rotation and continuing with current hands. */
+export function skipHandRotation(state: GameState, playerId: string): { state?: GameState; error?: string } {
+  const pending = state.pendingHandRotation;
+  if (state.status !== "playing" || !pending) {
+    return { error: "There is no hand rotation waiting right now." };
+  }
+  if (pending.playerId !== playerId) {
+    return { error: "Wait for your turn to finish this choice." };
+  }
+  const actorIndex = state.players.findIndex((player) => player.id === playerId && !player.eliminated);
+  if (actorIndex < 0) return { error: "Only active players can complete this choice." };
+
+  const next = cloneState(state);
+  next.pendingHandRotation = undefined;
+  next.turnIndex = nextIndexFrom(next, actorIndex, 1);
+  next.lastAction = `${next.players[actorIndex].name} kept everyone's current hands.`;
+  return { state: finalizeAfterEliminations(next) };
+}
+
 export function drawCards(state: GameState, count = 1, playerId = activePlayer(state)?.id): GameState {
   const current = activePlayer(state);
-  if (state.status !== "playing" || !playerId || !current || current.eliminated || playerId !== current.id || state.pendingColorSelection) return state;
+  if (state.status !== "playing" || !playerId || !current || current.eliminated || playerId !== current.id || hasPendingDecision(state)) return state;
   if (state.pendingDraw <= 0 && (state.forcedCardId || state.drawnCardId)) return state;
 
   const next = cloneState(state);
@@ -785,7 +926,7 @@ export function adminPickCard(
   cardId: string,
 ): { state?: GameState; error?: string } {
   if (state.status !== "playing") return { error: "This round is already over." };
-  if (state.pendingColorSelection) return { error: "Choose a color first." };
+  if (hasPendingDecision(state)) return { error: "Complete the active choice first." };
   const current = activePlayer(state);
   if (!current || current.eliminated || current.id !== playerId) return { error: "Wait for your turn to take a card." };
 
@@ -839,6 +980,16 @@ function pickBestAutoColor(hand: Card[], fallback: Color): Exclude<Color, "wild"
 export function timeoutTurn(state: GameState, playerId = activePlayer(state)?.id): GameState {
   const player = activePlayer(state);
   if (state.status !== "playing" || !playerId || !player || player.eliminated || player.id !== playerId || state.pendingColorSelection) return state;
+  if (state.pendingHandSwap) {
+    if (state.pendingHandSwap.playerId !== playerId) return state;
+    const kept = keepHand(state, playerId).state;
+    return kept ? { ...kept, lastAction: `${player.name} ran out of time and kept their hand.` } : state;
+  }
+  if (state.pendingHandRotation) {
+    if (state.pendingHandRotation.playerId !== playerId) return state;
+    const skipped = skipHandRotation(state, playerId).state;
+    return skipped ? { ...skipped, lastAction: `${player.name} ran out of time and skipped hand rotation.` } : state;
+  }
 
   const autoCard =
     player.hand.find((card) => card.color !== "wild" && canMatchCard(card, state)) ??
@@ -850,11 +1001,17 @@ export function timeoutTurn(state: GameState, playerId = activePlayer(state)?.id
       : undefined;
     const result = playCard(state, autoCard.id, chosenColor, playerId);
     if (result.state) {
-      const actionSuffix = result.state.status === "won"
-        ? ` ${result.state.lastAction}`
+      let resolved = result.state;
+      if (resolved.pendingHandSwap) {
+        resolved = keepHand(resolved, playerId).state ?? resolved;
+      } else if (resolved.pendingHandRotation) {
+        resolved = skipHandRotation(resolved, playerId).state ?? resolved;
+      }
+      const actionSuffix = resolved.status === "won"
+        ? ` ${resolved.lastAction}`
         : "";
       return {
-        ...result.state,
+        ...resolved,
         lastAction: `${player.name} ran out of time and auto-played ${displayCard(autoCard)}${chosenColor ? ` (${chosenColor})` : ""}.${actionSuffix}`,
       };
     }
@@ -882,7 +1039,7 @@ export function timeoutTurn(state: GameState, playerId = activePlayer(state)?.id
 export function canEndTurn(state: GameState, playerId: string): boolean {
   const active = activePlayer(state);
   return state.status === "playing" && !!active && !active.eliminated && active.id === playerId &&
-    !state.pendingColorSelection && !state.pendingDraw && !!state.drawnCardId &&
+    !hasPendingDecision(state) && !state.pendingDraw && !!state.drawnCardId &&
     !state.forcedCardId;
 }
 
@@ -899,7 +1056,7 @@ export function endTurn(state: GameState, playerId: string): GameState {
 }
 
 export function canDeclareUno(state: GameState, playerId: string): boolean {
-  if (state.status !== "playing" || state.pendingColorSelection) return false;
+  if (state.status !== "playing" || hasPendingDecision(state)) return false;
   const player = state.players.find((item) => item.id === playerId);
   if (!player || player.eliminated) return false;
   if (state.unoPendingPlayerId === playerId && player.hand.length === 1) return true;

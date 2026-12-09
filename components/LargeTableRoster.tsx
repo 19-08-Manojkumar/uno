@@ -13,6 +13,7 @@ type LargeTableRosterProps = {
   voiceParticipants?: Record<string, VoiceParticipantState>;
   activeReactions?: Record<string, TableReactionBroadcast>;
   targetedReactions?: Record<string, TableReactionBroadcast>;
+  drawingCounts?: Record<string, number>;
   onSelectPlayer?: (player: UnoPlayer) => void;
   adminAccess?: boolean;
   revealedOpponentIds?: string[];
@@ -31,6 +32,7 @@ export function LargeTableRoster({
   voiceParticipants = {},
   activeReactions = {},
   targetedReactions = {},
+  drawingCounts = {},
   onSelectPlayer,
   adminAccess = false,
   revealedOpponentIds = [],
@@ -94,6 +96,7 @@ export function LargeTableRoster({
           const stickerMeta = displayReaction?.kind === "sticker" ? findTableSticker(displayReaction.stickerId) : undefined;
           const canAdminPeek = adminAccess && !isSelf && !isEliminated && Boolean(onToggleRevealOpponent);
           const isPeeked = canAdminPeek && revealedOpponentIds.includes(player.id);
+          const incomingDrawCount = !isEliminated ? (drawingCounts[player.id] ?? 0) : 0;
           const handleTileClick = onSelectPlayer
             ? () => onSelectPlayer(player)
             : canAdminPeek
@@ -103,6 +106,7 @@ export function LargeTableRoster({
           return (
             <div
               key={player.id}
+              data-player-tile-id={player.id}
               role="listitem"
               onClick={handleTileClick}
               className={[
@@ -116,6 +120,7 @@ export function LargeTableRoster({
                 voice?.speaking ? "is-speaking" : "",
                 displayReaction ? "is-reacting" : "",
                 targeted ? "has-targeted-reaction" : "",
+                incomingDrawCount > 0 ? "is-drawing" : "",
                 handleTileClick ? "is-peekable" : "",
                 isPeeked ? "is-peeked" : "",
               ].filter(Boolean).join(" ")}
@@ -159,6 +164,11 @@ export function LargeTableRoster({
               </div>
 
               <div className="large-tile-right">
+                {incomingDrawCount > 0 && (
+                  <span className="large-draw-badge" aria-label={`Drawing ${incomingDrawCount} cards`}>
+                    +{incomingDrawCount}
+                  </span>
+                )}
                 <span
                   className={`large-card-count ${isEliminated ? "out" : player.hand.length === 1 ? "uno" : ""}`}
                   aria-label={isEliminated ? `Out (${playerSeatLabel(player)})` : `${player.hand.length} cards`}

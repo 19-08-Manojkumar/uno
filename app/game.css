@@ -3713,3 +3713,467 @@
 .uno-game-screen .profile-picker-form button:disabled {
   opacity: 0.45;
 }
+
+/* =========================================================
+   Neutral Draw Pulse, 7/0 Decision Modals & Public Messages
+   ========================================================= */
+
+@keyframes neutralDrawSheen {
+  0%, 100% {
+    opacity: 0.45;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 0.95;
+    transform: translateY(-2px);
+  }
+}
+
+.uno-game-screen .uno-card.pending-neutral-card {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.04));
+  border: 2px dashed rgba(215, 247, 106, 0.55);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.25);
+  display: grid;
+  place-items: center;
+}
+
+.uno-game-screen .pending-neutral-sheen {
+  width: 60%;
+  height: 58%;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.14);
+  animation: neutralDrawSheen 0.7s ease-in-out infinite;
+}
+
+.uno-game-screen .draw-neutral-pill {
+  position: absolute;
+  left: 50%;
+  top: -32px;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(20, 24, 44, 0.92);
+  border: 1px solid rgba(215, 247, 106, 0.58);
+  color: #e6ff8c;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 12;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.35);
+}
+
+.uno-game-screen .uno-draw-pile.drawing-pulse {
+  transform: scale(0.96);
+  filter: drop-shadow(0 0 14px rgba(215, 247, 106, 0.55));
+}
+
+.uno-game-screen .uno-decision-backdrop {
+  z-index: 46;
+}
+
+.uno-game-screen .uno-decision-card {
+  width: min(390px, calc(100vw - 24px));
+  display: grid;
+  gap: 12px;
+  padding: 20px;
+  border-radius: 20px;
+  background: linear-gradient(160deg, rgba(44, 18, 15, 0.98), rgba(22, 26, 46, 0.98));
+  border: 1px solid rgba(255, 224, 166, 0.38);
+  box-shadow: 0 24px 54px rgba(8, 5, 6, 0.72);
+  color: #fff6e2;
+  text-align: center;
+}
+
+.uno-game-screen .decision-card-kicker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(215, 247, 106, 0.14);
+  border: 1px solid rgba(215, 247, 106, 0.38);
+  color: #d7f76a;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.uno-game-screen .uno-decision-card h2 {
+  font-size: 22px;
+  font-weight: 900;
+  margin: 0;
+  letter-spacing: -0.02em;
+}
+
+.uno-game-screen .uno-decision-card p {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: rgba(255, 242, 214, 0.8);
+  margin: 0;
+}
+
+.uno-game-screen .decision-target-list {
+  display: grid;
+  gap: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.uno-game-screen .decision-target-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+  text-align: left;
+  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.uno-game-screen .decision-target-btn:hover {
+  transform: translateY(-1px);
+  border-color: rgba(215, 247, 106, 0.58);
+  background: rgba(215, 247, 106, 0.14);
+}
+
+.uno-game-screen .decision-target-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.12);
+  font-size: 19px;
+  flex: 0 0 auto;
+}
+
+.uno-game-screen .decision-target-meta {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.uno-game-screen .decision-target-meta strong {
+  font-size: 13px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uno-game-screen .decision-target-meta small {
+  font-size: 10.5px;
+  color: rgba(255, 238, 206, 0.72);
+}
+
+.uno-game-screen .decision-target-cta {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #d7f76a;
+  color: #111626;
+  font-size: 11px;
+  font-weight: 900;
+}
+
+.uno-game-screen .decision-action-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.uno-game-screen .decision-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 11px;
+  background: #d7f76a;
+  color: #111524;
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.uno-game-screen .decision-keep-btn {
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff3da;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.uno-game-screen .decision-keep-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* Public Room-Wide Chat / Reaction Messages Feed */
+.uno-game-screen .room-public-messages {
+  position: absolute;
+  left: clamp(14px, 4vw, 48px);
+  bottom: clamp(192px, 25vh, 228px);
+  z-index: 19;
+  display: grid;
+  gap: 5px;
+  justify-items: start;
+  max-width: min(280px, 56vw);
+  pointer-events: none;
+}
+
+.uno-game-screen .room-public-msg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: 12px;
+  background: rgba(20, 23, 42, 0.88);
+  border: 1px solid rgba(255, 224, 168, 0.34);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.38);
+  color: #fff6e0;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.uno-game-screen .room-public-msg-avatar {
+  font-size: 13px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.uno-game-screen .room-public-msg-pill strong {
+  color: #d7f76a;
+  font-weight: 800;
+  flex: 0 0 auto;
+}
+
+.uno-game-screen .room-public-msg-pill span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .uno-game-screen .room-public-messages {
+    left: 12px;
+    bottom: 206px;
+    max-width: 68vw;
+  }
+  .uno-game-screen .decision-action-row {
+    grid-template-columns: 1fr;
+  }
+  .uno-game-screen .decision-wait-pill {
+    padding: 8px 13px;
+    gap: 8px;
+    font-size: 11px;
+  }
+  .uno-game-screen .decision-wait-card-badge {
+    width: 28px;
+    height: 36px;
+  }
+}
+
+/* Multi-Card Draw Animation Glow, Neutral Card Cue & +N Badges */
+.uno-game-screen .draw-flight-layer .uno-card-flight.draw-flight {
+  filter: drop-shadow(0 8px 16px rgba(15, 10, 8, 0.52)) drop-shadow(0 0 10px rgba(255, 224, 130, 0.35));
+}
+
+.uno-game-screen .draw-flight-neutral-card {
+  width: clamp(46px, 4.6vw, 68px);
+  aspect-ratio: 62 / 94;
+  border-radius: 10px;
+  border: 1.5px dashed rgba(215, 247, 106, 0.72);
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.24), rgba(215, 247, 106, 0.12));
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.32), 0 0 14px rgba(215, 247, 106, 0.25);
+}
+
+.uno-game-screen .uno-draw-pile.reshuffling {
+  animation: drawPileReshuffle 0.42s ease-out;
+}
+
+@keyframes drawPileReshuffle {
+  0% { transform: scale(1) rotate(0deg); filter: drop-shadow(0 0 0 rgba(255, 232, 140, 0)); }
+  45% { transform: scale(1.08) rotate(-4deg); filter: drop-shadow(0 0 18px rgba(255, 232, 140, 0.85)); }
+  100% { transform: scale(1) rotate(0deg); filter: drop-shadow(0 0 0 rgba(255, 232, 140, 0)); }
+}
+
+.uno-game-screen .seat-draw-count-pill,
+.uno-game-screen .self-draw-count-pill {
+  position: absolute;
+  z-index: 32;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ffe264, #ff962e);
+  border: 1.5px solid #fff7d6;
+  color: #361004;
+  font: 900 13px / 1 "Arial Black", sans-serif;
+  box-shadow: 0 6px 14px rgba(24, 6, 3, 0.5);
+  pointer-events: none;
+  animation: drawCountPop 0.36s ease-out;
+}
+
+.uno-game-screen .seat-draw-count-pill {
+  top: -12px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.uno-game-screen .self-draw-count-pill {
+  top: -18px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+@keyframes drawCountPop {
+  0% { opacity: 0; transform: translateX(-50%) scale(0.6) translateY(8px); }
+  65% { opacity: 1; transform: translateX(-50%) scale(1.12) translateY(-2px); }
+  100% { opacity: 1; transform: translateX(-50%) scale(1) translateY(0); }
+}
+
+.uno-game-screen .large-player-tile.is-drawing {
+  border-color: rgba(255, 214, 92, 0.86);
+  box-shadow: 0 0 16px rgba(255, 200, 72, 0.45);
+}
+
+.uno-game-screen .large-draw-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ffe264, #ff962e);
+  color: #2f0d03;
+  font: 900 10px / 1 "Arial Black", sans-serif;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+/* Centered Animated Waiting Overlays for 7 Swap & 0 Rotation */
+.uno-game-screen .decision-wait-overlay {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 27;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.uno-game-screen .decision-wait-aura {
+  position: absolute;
+  width: clamp(148px, 20vw, 220px);
+  height: clamp(148px, 20vw, 220px);
+  border-radius: 50%;
+  filter: blur(18px);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.uno-game-screen .decision-wait-aura.swap-aura {
+  background: radial-gradient(circle, rgba(215, 247, 106, 0.55), rgba(47, 141, 255, 0.25), transparent 72%);
+  animation: decisionPulse 1.6s ease-in-out infinite;
+}
+
+.uno-game-screen .decision-wait-aura.rotation-aura {
+  background: conic-gradient(from 0deg, rgba(255, 208, 40, 0.5), rgba(40, 209, 124, 0.45), rgba(47, 141, 255, 0.45), rgba(255, 208, 40, 0.5));
+}
+
+.uno-game-screen .decision-wait-aura.rotation-aura.cw {
+  animation: decisionSpinCw 2.6s linear infinite;
+}
+
+.uno-game-screen .decision-wait-aura.rotation-aura.ccw {
+  animation: decisionSpinCcw 2.6s linear infinite;
+}
+
+.uno-game-screen .decision-wait-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(350px, 88vw);
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 228, 166, 0.62);
+  background: linear-gradient(135deg, rgba(20, 24, 46, 0.95), rgba(48, 20, 16, 0.95));
+  box-shadow: 0 12px 28px rgba(8, 6, 14, 0.62), 0 0 22px rgba(255, 214, 96, 0.28);
+  color: #fff6e0;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.uno-game-screen .decision-wait-card-badge {
+  width: 32px;
+  height: 42px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  color: #ffffff;
+  font: 900 14px / 1 "Arial Black", sans-serif;
+  flex: 0 0 auto;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+  animation: decisionCardBob 1.5s ease-in-out infinite;
+}
+
+.uno-game-screen .decision-wait-card-badge.card-7 {
+  background: linear-gradient(155deg, #ff4b5e, #c81b32);
+}
+
+.uno-game-screen .decision-wait-card-badge.card-0 {
+  background: linear-gradient(155deg, #27a4ff, #1463c9);
+}
+
+.uno-game-screen .decision-wait-card-badge .spin-cw {
+  animation: decisionSpinCw 2s linear infinite;
+}
+
+.uno-game-screen .decision-wait-card-badge .spin-ccw {
+  animation: decisionSpinCcw 2s linear infinite;
+}
+
+.uno-game-screen .decision-wait-avatar {
+  font-size: 17px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.uno-game-screen .decision-wait-text {
+  line-height: 1.25;
+}
+
+.uno-game-screen .decision-wait-text strong {
+  color: #d7f76a;
+  font-weight: 900;
+}
+
+@keyframes decisionPulse {
+  0%, 100% { transform: scale(0.95); opacity: 0.65; }
+  50% { transform: scale(1.08); opacity: 0.9; }
+}
+
+@keyframes decisionCardBob {
+  0%, 100% { transform: translateY(0) rotate(-3deg); }
+  50% { transform: translateY(-3px) rotate(3deg); }
+}
+
+@keyframes decisionSpinCw {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes decisionSpinCcw {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}

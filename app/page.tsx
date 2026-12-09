@@ -2,12 +2,12 @@
 
 import { type CSSProperties, type FormEvent, type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "framer-motion";
-import { ArrowLeft, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, Loader2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, Settings, Share2, Shield, Shuffle, Sparkles, Timer, Trophy, Users, Volume2, WifiOff, X, Zap } from "lucide-react";
-import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, Color, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, getRotationInfo, HouseRules, MAX_PLAYERS, MERCY_HAND_LIMIT, MIN_PLAYERS, playCard, roomCode, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
+import { ArrowLeft, ArrowLeftRight, ArrowRight, Check, ChevronRight, CircleHelp, Copy, Crown, Eye, EyeOff, Flame, Gamepad2, Layers, Link2, Loader2, LogOut, Menu, MessageCircle, Mic, Palette, Play, RotateCcw, RotateCw, Settings, Share2, Shield, Shuffle, Sparkles, Timer, Trophy, Users, Volume2, WifiOff, X, Zap } from "lucide-react";
+import { activePlayer, adminPickCard, canDeclareUno, canDraw, canEndTurn, canPlay, Card, chooseColor as chooseGameColor, chooseHandSwapTarget, Color, confirmHandRotation, declareUno, DEFAULT_RULES, displayCard, drawCards, endTurn, GameState, getEligibleSwapTargets, getRotationInfo, HouseRules, keepHand, MAX_PLAYERS, MERCY_HAND_LIMIT, MIN_PLAYERS, playCard, roomCode, skipHandRotation, startGame, timeoutTurn, UnoPlayer } from "../lib/uno-engine";
 import { extractOnlineErrorMessage, isLargeTableMode } from "../lib/online-game";
-import { applyOnlinePresenceToPlayers, applyRoomBroadcastToState, classifyBroadcastEvent, predictOptimisticAction, shouldApplySyncSnapshot, type ClientGameAction } from "../lib/optimistic-uno";
+import { applyOnlinePresenceToPlayers, applyRoomBroadcastToState, classifyBroadcastEvent, filterActiveDrawFlights, isMaskedDeckState, planDrawFlights, predictOptimisticAction, shouldApplySyncSnapshot, type ClientGameAction } from "../lib/optimistic-uno";
 import { generateRandomProfile, LEGACY_MOJIBAKE_AVATARS, normalizePlayerAvatar, PLAYER_AVATARS, resolveStoredProfile, type PlayerProfile } from "../lib/player-profile";
-import { buildTableReactionBroadcast, isTableReactionBroadcast, roomChannelName, type RoomActionBroadcast, type TableReactionBroadcast, type TableReactionKind } from "../lib/realtime-broadcast";
+import { buildTableReactionBroadcast, isTableReactionBroadcast, roomChannelName, sanitizeReactionContent, type RoomActionBroadcast, type TableReactionBroadcast, type TableReactionKind } from "../lib/realtime-broadcast";
 import { findTableSticker, PROFILE_QUICK_TEXTS, TABLE_QUICK_EMOJIS, TABLE_QUICK_PHRASES, TABLE_STICKERS } from "../lib/table-reactions";
 import { supabase } from "../lib/supabase";
 import { VoiceSessionController, createVoiceSnapshot, type VoiceControlEvent, type VoiceSnapshot } from "../lib/voice-chat";
@@ -17,8 +17,34 @@ import { VoiceControlBar } from "../components/VoiceControlBar";
 type View = "home" | "create" | "join" | "lobby" | "game";
 type Profile = PlayerProfile;
 type RoomPlayer = Profile & { ready: boolean; host?: boolean; connected?: boolean };
-type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number };
+type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "neutral-draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number; showFace?: boolean; totalCount?: number; batchIndex?: number };
 type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState; adminAccess?: boolean };
+type ActionPerfRecord = {
+  actionId: string;
+  action: ClientGameAction;
+  clickTimestamp: number;
+  optimisticUpdateTimestamp: number;
+  animationStartTimestamp: number;
+  serverResponseTimestamp?: number;
+  reconciledTimestamp?: number;
+  optimisticMs: number;
+  serverRttMs?: number;
+  totalReconcileMs?: number;
+  status: "pending" | "confirmed" | "rejected";
+};
+
+function recordPerfMetric(entry: ActionPerfRecord) {
+  if (typeof window === "undefined") return;
+  const host = window as Window & { __unoPerf?: ActionPerfRecord[] };
+  if (!host.__unoPerf) host.__unoPerf = [];
+  const existingIdx = host.__unoPerf.findIndex((item) => item.actionId === entry.actionId);
+  if (existingIdx >= 0) {
+    host.__unoPerf[existingIdx] = entry;
+  } else {
+    host.__unoPerf.push(entry);
+    if (host.__unoPerf.length > 40) host.__unoPerf.splice(0, host.__unoPerf.length - 40);
+  }
+}
 
 function recordTelemetryEvent(event: string, detail: Record<string, unknown>) {
   if (typeof window === "undefined") return;
@@ -582,8 +608,8 @@ function CardCornerBadge({ card, bottom = false }: { card: Card; bottom?: boolea
 function CardView({ card, playable, onClick, small = false }: { card: Card; playable?: boolean; onClick?: () => void; small?: boolean }) {
   if (card.id.startsWith("hidden-")) {
     return (
-      <motion.div className={`uno-card pending-hidden-card ${small ? "small" : ""}`} aria-hidden="true">
-        <UnoCardBackArt />
+      <motion.div className={`uno-card pending-hidden-card pending-neutral-card ${small ? "small" : ""}`} aria-hidden="true">
+        <span className="pending-neutral-sheen" />
       </motion.div>
     );
   }
@@ -1042,9 +1068,9 @@ export default function Home() {
   type QueuedMove = {
     actionId: string;
     action: ClientGameAction;
-    extra: { cardId?: string; color?: Exclude<Color, "wild"> };
+    extra: { cardId?: string; color?: Exclude<Color, "wild">; targetPlayerId?: string };
     playedCard?: Card;
-    enqueuedAt?: number;
+    perf?: ActionPerfRecord;
   };
 
   const viewRef = useRef(view);
@@ -1061,6 +1087,8 @@ export default function Home() {
   adminAccessRef.current = adminAccess;
   const profileRef = useRef(profile);
   profileRef.current = profile;
+  const playersRef = useRef(players);
+  playersRef.current = players;
 
   const confirmedSnapshotRef = useRef<OnlineSnapshot | null>(null);
   const moveQueueRef = useRef<QueuedMove[]>([]);
@@ -1080,7 +1108,9 @@ export default function Home() {
   const seenReactionIdsRef = useRef<Set<string>>(new Set());
   const lastReactionSentAtRef = useRef(0);
 
-  const [drawPending, setDrawPending] = useState(false);
+  const [drawPendingCount, setDrawPendingCount] = useState(0);
+  const drawPending = drawPendingCount > 0;
+  const [deckReshuffling, setDeckReshuffling] = useState(false);
 
   const clearTableReactions = useCallback(() => {
     reactionTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -1098,7 +1128,7 @@ export default function Home() {
     }
     setTableReactions((prev) => {
       if (prev.some((item) => item.reactionId === reaction.reactionId)) return prev;
-      const next = [...prev, reaction];
+      const next = [...prev, reaction].sort((a, b) => a.createdAt - b.createdAt);
       if (next.length > 6) {
         const dropped = next.shift();
         if (dropped) {
@@ -1115,7 +1145,7 @@ export default function Home() {
       const timer = window.setTimeout(() => {
         reactionTimersRef.current.delete(reaction.reactionId);
         setTableReactions((prev) => prev.filter((item) => item.reactionId !== reaction.reactionId));
-      }, 3400);
+      }, 6500);
       reactionTimersRef.current.set(reaction.reactionId, timer);
     }
   }, []);
@@ -1126,6 +1156,7 @@ export default function Home() {
   }, []);
 
   const commitGame = (next: GameState) => {
+    setDrawFlights((current) => filterActiveDrawFlights(current, next));
     gameRef.current = next;
     setGame(next);
   };
@@ -1142,7 +1173,8 @@ export default function Home() {
     clearTableReactions();
     setConnectionState("online");
     setPendingActionCount(0);
-    setDrawPending(false);
+    setDrawPendingCount(0);
+    setDeckReshuffling(false);
     setSessionId(null);
     setRoom("");
     setRoomId(null);
@@ -1271,7 +1303,13 @@ export default function Home() {
         if (active && payload) handleBroadcastAction(payload as RoomActionBroadcast);
       })
       .on("broadcast", { event: "table_reaction" }, ({ payload }) => {
-        if (active && isTableReactionBroadcast(payload)) pushTableReaction(payload);
+        if (!active || !isTableReactionBroadcast(payload)) return;
+        if (payload.roomId !== roomIdRef.current) return;
+        const isRoomMember =
+          playersRef.current.some((player) => player.id === payload.actorId) ||
+          Boolean(gameRef.current?.players.some((player) => player.id === payload.actorId));
+        if (!isRoomMember) return;
+        pushTableReaction(payload);
       })
       .on("presence", { event: "sync" }, () => {
         if (!active || !presenceSyncedOnce) return;
@@ -1302,6 +1340,7 @@ export default function Home() {
         const changed = payload.new as { id?: string; version?: number };
         if (!active || changed.id !== sessionIdRef.current || typeof changed.version !== "number") return;
         if (changed.version <= sessionVersionRef.current) return;
+        if (moveInFlightRef.current || moveQueueRef.current.length > 0) return;
         pendingRecoveryVersionRef.current = Math.max(pendingRecoveryVersionRef.current, changed.version);
         void syncOnlineGame({ recovery: changed.version });
       })
@@ -1502,9 +1541,9 @@ export default function Home() {
     target?: { id: string; name: string },
   ) => {
     const now = Date.now();
-    if (now - lastReactionSentAtRef.current < 320) return;
-    const trimmed = content.trim();
-    if (!trimmed) return;
+    if (now - lastReactionSentAtRef.current < 380) return;
+    const sanitized = sanitizeReactionContent(content, 32);
+    if (!sanitized) return;
     lastReactionSentAtRef.current = now;
     const payload = buildTableReactionBroadcast({
       roomId: roomIdRef.current ?? (room || "local"),
@@ -1514,7 +1553,7 @@ export default function Home() {
       targetId: target?.id,
       targetName: target?.name,
       kind,
-      content: trimmed,
+      content: sanitized,
       stickerId,
       createdAt: now,
     });
@@ -1730,56 +1769,70 @@ export default function Home() {
   const animateCard = (card: Card, kind: CardFlight["kind"], sourceId?: string) => {
     const flight = { card, id: ++flightIdRef.current, kind, sourceId };
     setCardFlight(flight);
-    const duration = kind === "win" ? 560 : 380;
+    const duration = kind === "win" ? 480 : 240;
     window.setTimeout(() => setCardFlight((current) => current?.id === flight.id ? null : current), duration);
   };
 
+  const triggerNeutralDrawCue = (targetId: string, expectedCount: number) => {
+    const flight: CardFlight = {
+      card: { id: `neutral-draw-${Date.now()}`, color: "wild", kind: "wild", value: null },
+      id: ++flightIdRef.current,
+      kind: "neutral-draw",
+      targetId,
+      delay: 0,
+      showFace: false,
+      totalCount: Math.max(1, expectedCount),
+      batchIndex: 0,
+    };
+    setDrawFlights((current) => [
+      ...current.filter((item) => item.kind !== "neutral-draw"),
+      flight,
+    ]);
+    window.setTimeout(() => {
+      setDrawFlights((current) => current.filter((item) => item.id !== flight.id));
+    }, 650);
+  };
+
   const animateAddedCards = (before: GameState, after: GameState, initialDelay = 0) => {
-    const flights: CardFlight[] = [];
-    let delay = initialDelay;
-    for (const player of after.players) {
-      const prevPlayer = before.players.find((item) => item.id === player.id);
-      const prevHand = prevPlayer?.hand ?? [];
-      const previousCards = new Set(prevHand.map((card) => card.id));
-      let addedCards = player.hand.filter((card) => !previousCards.has(card.id));
-      // For masked hands or self placeholder -> real card swaps, size the flight by actual delta cleanly.
-      if (addedCards.length > Math.max(0, player.hand.length - prevHand.length)) {
-        const deltaCount = Math.max(0, player.hand.length - prevHand.length);
-        addedCards = deltaCount > 0 ? addedCards.slice(-deltaCount) : [];
-      }
-      addedCards.forEach((card, index) => {
-        flights.push({
-          card,
-          id: ++flightIdRef.current,
-          kind: "draw",
-          targetId: player.id,
-          delay: (delay + index * 110) / 1000,
-        });
-      });
-      delay += addedCards.length * 110;
+    if (before.discardPile.length > 1 && after.discardPile.length === 1 && after.drawPile.length > 0) {
+      setDeckReshuffling(true);
+      window.setTimeout(() => setDeckReshuffling(false), 450);
     }
-    if (flights.length === 0) return;
-    setDrawFlights((current) => [...current, ...flights]);
+    const planned = planDrawFlights(before, after, profileRef.current.id, initialDelay, 85);
+    if (planned.length === 0) {
+      setDrawFlights((current) => filterActiveDrawFlights(current, after));
+      return;
+    }
+    const flights: CardFlight[] = planned.map((plan) => ({
+      card: plan.card,
+      id: ++flightIdRef.current,
+      kind: "draw",
+      targetId: plan.targetId,
+      delay: plan.delaySec,
+      showFace: plan.showFace,
+      totalCount: plan.totalCount,
+      batchIndex: plan.batchIndex,
+    }));
+    setDrawFlights((current) => [
+      ...filterActiveDrawFlights(
+        current.filter((item) => item.kind !== "neutral-draw"),
+        after,
+      ),
+      ...flights,
+    ]);
+    const maxDelayMs = Math.max(...planned.map((plan) => Math.round(plan.delaySec * 1000)));
     const ids = new Set(flights.map((flight) => flight.id));
     window.setTimeout(() => {
       setDrawFlights((current) => current.filter((flight) => !ids.has(flight.id)));
-    }, delay + 800);
-  };
-
-  const animateOptimisticMaskedDraw = (targetId: string) => {
-    const id = ++flightIdRef.current;
-    const stub: Card = { id: `optimistic-draw-${id}`, color: "wild", kind: "wild", value: null };
-    setDrawFlights((current) => [...current, { card: stub, id, kind: "deal", targetId, delay: 0 }]);
-    window.setTimeout(() => {
-      setDrawFlights((current) => current.filter((flight) => flight.id !== id));
-    }, 680);
+    }, maxDelayMs + 520);
   };
 
   const handleDraw = () => {
+    const clickAt = performance.now();
     const current = gameRef.current;
     if (!current || !canDraw(current, profile.id)) return;
     if (roomId && sessionId) {
-      enqueueOnlineMove("draw");
+      enqueueOnlineMove("draw", {}, undefined, clickAt);
       return;
     }
     const nextGame = drawCards(current, 1, profile.id);
@@ -1801,6 +1854,24 @@ export default function Home() {
         const colored = chooseGameColor(current, bot.id, colors[Math.floor(Math.random() * colors.length)].key);
         animateAddedCards(current, colored);
         commitGame(colored);
+        return;
+      }
+      if (current.pendingHandSwap?.playerId === bot.id) {
+        const targets = getEligibleSwapTargets(current, bot.id);
+        const lowest = targets.reduce<UnoPlayer | null>((best, cand) => (!best || cand.hand.length < best.hand.length ? cand : best), null);
+        const res = lowest && lowest.hand.length < bot.hand.length
+          ? chooseHandSwapTarget(current, bot.id, lowest.id)
+          : keepHand(current, bot.id);
+        if (res.state) commitGame(res.state);
+        return;
+      }
+      if (current.pendingHandRotation?.playerId === bot.id) {
+        const activeOpponents = current.players.filter((p) => !p.eliminated && p.id !== bot.id);
+        const minOppCount = activeOpponents.reduce((m, p) => Math.min(m, p.hand.length), Infinity);
+        const res = minOppCount < bot.hand.length
+          ? confirmHandRotation(current, bot.id)
+          : skipHandRotation(current, bot.id);
+        if (res.state) commitGame(res.state);
         return;
       }
       const playable = bot.hand.find((card) => canPlay(card, current, bot.id));
@@ -1863,7 +1934,7 @@ export default function Home() {
           moveInFlightRef.current = false;
           inFlightActionRef.current = null;
           setPendingActionCount(0);
-          setDrawPending(false);
+          setDrawPendingCount(0);
           sessionVersionRef.current = -1;
           animatedBroadcastDrawVersionRef.current = -1;
         }
@@ -1876,8 +1947,10 @@ export default function Home() {
         setAdminAccess(Boolean(snapshot.adminAccess));
         setServerTurnStartedAt(snapshot.turnStartedAt);
         if (!isNewSession && prevGame && animatedBroadcastDrawVersionRef.current < snapshot.version) {
+          animatedBroadcastDrawVersionRef.current = snapshot.version;
           animateAddedCards(prevGame, snapshot.state, 0);
         }
+        setDrawFlights((current) => filterActiveDrawFlights(current, snapshot.state));
         gameRef.current = snapshot.state;
         setGame(snapshot.state);
         if (recoveryNeeded || options.rollback) {
@@ -1986,19 +2059,13 @@ export default function Home() {
             action: nextItem.action,
             ...nextItem.extra,
           });
-          const confirmMs = Math.round(performance.now() - sentAt);
-          recordTelemetryEvent("action_confirmed", {
-            action: nextItem.action,
-            version: result.version,
-            clientRttMs: confirmMs,
-            serverMs: result.serverMs ?? null,
-            totalMs: nextItem.enqueuedAt ? Math.round(performance.now() - nextItem.enqueuedAt) : confirmMs,
-          });
+          const serverResponseTimestamp = performance.now();
+          const confirmMs = Math.round(serverResponseTimestamp - sentAt);
 
           moveQueueRef.current.shift();
           inFlightActionRef.current = null;
           setPendingActionCount(moveQueueRef.current.length);
-          if (nextItem.action === "draw") setDrawPending(false);
+          if (nextItem.action === "draw") setDrawPendingCount(0);
 
           sessionVersionRef.current = result.version;
           pendingRecoveryVersionRef.current = 0;
@@ -2010,33 +2077,86 @@ export default function Home() {
           // Only update React state once the tail of the optimistic chain drains so intermediate steps don't flicker UI.
           if (moveQueueRef.current.length === 0) {
             const previousUI = gameRef.current;
-            if (nextItem.action === "play" || nextItem.action === "choose_color") {
-              // Preserve the ongoing optimistic card flight without restarting it; sync only newly revealed server cards if needed.
+            if (
+              nextItem.action === "draw" ||
+              nextItem.action === "play" ||
+              nextItem.action === "choose_color" ||
+              nextItem.action === "choose_hand_swap" ||
+              nextItem.action === "choose_hand_swap_target" ||
+              nextItem.action === "confirm_hand_rotation"
+            ) {
+              // Preserve ongoing play flight without restarting it; animate newly arrived local or unpredicted draws.
               if (previousUI) {
-                const viewerBefore = previousUI.players.find((p) => p.id === profileRef.current.id);
-                const viewerAfter = result.state.players.find((p) => p.id === profileRef.current.id);
-                const hasHiddenDiff = viewerBefore?.hand.some((c) => c.id.startsWith("hidden-")) ||
-                  (viewerAfter && viewerBefore && viewerAfter.hand.length > viewerBefore.hand.length);
-                if (hasHiddenDiff) animateAddedCards(previousUI, result.state, 0);
+                const anyAdded = result.state.players.some((playerAfter) => {
+                  if (playerAfter.eliminated) return false;
+                  const playerBefore = previousUI.players.find((p) => p.id === playerAfter.id);
+                  return Boolean(playerBefore && playerAfter.hand.length > playerBefore.hand.length);
+                });
+                if (anyAdded) {
+                  animatedBroadcastDrawVersionRef.current = result.version;
+                  animateAddedCards(previousUI, result.state, 0);
+                } else {
+                  setDrawFlights((flights) =>
+                    filterActiveDrawFlights(
+                      flights.filter((flight) => flight.kind !== "neutral-draw"),
+                      result.state,
+                    ),
+                  );
+                }
               }
+            } else {
+              setDrawFlights((flights) => filterActiveDrawFlights(flights, result.state));
             }
             gameRef.current = result.state;
             setGame(result.state);
             if (!result.state.pendingColorSelection) setSelectedCard(null);
           }
+
+          const reconciledTimestamp = performance.now();
+          if (nextItem.perf) {
+            const completedPerf: ActionPerfRecord = {
+              ...nextItem.perf,
+              serverResponseTimestamp,
+              reconciledTimestamp,
+              serverRttMs: confirmMs,
+              totalReconcileMs: Number((reconciledTimestamp - nextItem.perf.clickTimestamp).toFixed(2)),
+              status: "confirmed",
+            };
+            recordPerfMetric(completedPerf);
+          }
+          recordTelemetryEvent("action_confirmed", {
+            action: nextItem.action,
+            version: result.version,
+            optimisticMs: nextItem.perf?.optimisticMs ?? null,
+            clientRttMs: confirmMs,
+            serverMs: result.serverMs ?? null,
+            totalMs: nextItem.perf ? Math.round(reconciledTimestamp - nextItem.perf.clickTimestamp) : confirmMs,
+          });
         } catch (error) {
+          const failedAt = performance.now();
+          if (nextItem.perf) {
+            recordPerfMetric({
+              ...nextItem.perf,
+              serverResponseTimestamp: failedAt,
+              reconciledTimestamp: failedAt,
+              serverRttMs: Math.round(failedAt - sentAt),
+              totalReconcileMs: Number((failedAt - nextItem.perf.clickTimestamp).toFixed(2)),
+              status: "rejected",
+            });
+          }
           // Reject or conflict: abort remaining optimistic chain, roll back cleanly, and resync authoritative state.
           recordTelemetryEvent("action_conflict", {
             action: nextItem.action,
             error: error instanceof Error ? error.message : "rejected",
-            clientRttMs: Math.round(performance.now() - sentAt),
+            clientRttMs: Math.round(failedAt - sentAt),
           });
           moveQueueRef.current = [];
           inFlightActionRef.current = null;
           setPendingActionCount(0);
-          setDrawPending(false);
+          setDrawPendingCount(0);
           setSelectedCard(null);
           setCardFlight(null);
+          setDrawFlights((flights) => flights.filter((flight) => flight.kind !== "neutral-draw"));
 
           const rollback = confirmedSnapshotRef.current;
           if (rollback) {
@@ -2060,10 +2180,10 @@ export default function Home() {
 
   const enqueueOnlineMove = (
     action: ClientGameAction,
-    extra: { cardId?: string; color?: Exclude<Color, "wild"> } = {},
+    extra: { cardId?: string; color?: Exclude<Color, "wild">; targetPlayerId?: string } = {},
     playedCard?: Card,
+    clickAt = performance.now(),
   ) => {
-    const tStart = performance.now();
     const current = gameRef.current;
     if (!current || !sessionIdRef.current) return;
 
@@ -2072,11 +2192,13 @@ export default function Home() {
     const hasPending = moveInFlightRef.current || moveQueueRef.current.length > 0;
     const prevPendingAction = queuedTail?.action ?? currentInFlight?.action;
 
-    // Enforce single pending move with clean chaining only for Wild -> Choose Color and pre-call UNO -> Play.
+    // Enforce single pending move with clean chaining for Wild -> Choose Color, 7/0 -> Decision, and pre-call UNO -> Play.
     const isValidChain =
       (action === "choose_color" && prevPendingAction === "play") ||
+      ((action === "choose_hand_swap" || action === "choose_hand_swap_target" || action === "keep_hand" || action === "confirm_hand_rotation" || action === "skip_hand_rotation") && prevPendingAction === "play") ||
       (action === "play" && prevPendingAction === "declare_uno");
     if (hasPending && !isValidChain) return;
+    if (action === "play" && extra.cardId && (currentInFlight?.extra.cardId === extra.cardId || moveQueueRef.current.some((item) => item.extra.cardId === extra.cardId))) return;
     if (action === "draw" && (drawPending || moveQueueRef.current.some((item) => item.action === "draw"))) return;
 
     if (!confirmedSnapshotRef.current) {
@@ -2095,18 +2217,34 @@ export default function Home() {
       return;
     }
 
-    // Trigger visual state and card animations immediately without waiting for network round-trip.
+    const actionId = createActionId();
+    let animationStartTimestamp = performance.now();
+
+    const hasOpponentDrawInPrediction = prediction.state.players.some((playerAfter) => {
+      if (playerAfter.id === profile.id || playerAfter.eliminated) return false;
+      const beforePlayer = current.players.find((p) => p.id === playerAfter.id);
+      return Boolean(beforePlayer && playerAfter.hand.length > beforePlayer.hand.length);
+    });
+
+    // Update React state and start local animation synchronously BEFORE scheduling background HTTP request.
     if (action === "play" && playedCard) {
+      animationStartTimestamp = performance.now();
       animateCard(playedCard, prediction.state.status === "won" ? "win" : "play", profile.id);
-      animateAddedCards(current, prediction.state, 120);
       setSelectedCard(prediction.state.pendingColorSelection?.playerId === profile.id ? playedCard : null);
+      if (hasOpponentDrawInPrediction || !isMaskedDeckState(current)) {
+        animateAddedCards(current, prediction.state, 80);
+      }
     } else if (action === "choose_color") {
       setSelectedCard(null);
-      animateAddedCards(current, prediction.state, 60);
+      if (hasOpponentDrawInPrediction || !isMaskedDeckState(current)) {
+        animateAddedCards(current, prediction.state, 40);
+      }
     } else if (action === "draw") {
-      setDrawPending(true);
-      if (prediction.state === current || prediction.state.players.some((p) => p.hand.some((c) => c.id.startsWith("hidden-")))) {
-        animateOptimisticMaskedDraw(profile.id);
+      const expectedDrawCount = current.pendingDraw > 0 ? current.pendingDraw : 1;
+      setDrawPendingCount(expectedDrawCount);
+      animationStartTimestamp = performance.now();
+      if (prediction.maskedPendingDraw) {
+        triggerNeutralDrawCue(profile.id, expectedDrawCount);
       } else {
         animateAddedCards(current, prediction.state);
       }
@@ -2119,41 +2257,62 @@ export default function Home() {
     }
     setServerTurnStartedAt(new Date().toISOString());
 
-    const optimisticMs = Number((performance.now() - tStart).toFixed(2));
-    recordTelemetryEvent("optimistic_applied", { action, optimisticMs });
+    const optimisticUpdateTimestamp = performance.now();
+    const optimisticMs = Number((optimisticUpdateTimestamp - clickAt).toFixed(2));
+    const perf: ActionPerfRecord = {
+      actionId,
+      action,
+      clickTimestamp: clickAt,
+      optimisticUpdateTimestamp,
+      animationStartTimestamp,
+      optimisticMs,
+      status: "pending",
+    };
+    recordPerfMetric(perf);
+    recordTelemetryEvent("optimistic_applied", {
+      action,
+      clickTimestamp: clickAt,
+      optimisticUpdateTimestamp,
+      animationStartTimestamp,
+      optimisticMs,
+    });
 
     moveQueueRef.current.push({
-      actionId: createActionId(),
+      actionId,
       action,
       extra,
       playedCard,
-      enqueuedAt: tStart,
+      perf,
     });
     setPendingActionCount(moveQueueRef.current.length);
-    void flushMoveQueue();
+    window.setTimeout(() => {
+      void flushMoveQueue();
+    }, 0);
   };
 
   const handlePlay = (card: Card) => {
+    const clickAt = performance.now();
     const current = gameRef.current;
     if (!current || activePlayer(current).id !== profile.id) return;
     if (roomId && sessionId) {
-      enqueueOnlineMove("play", { cardId: card.id }, card);
+      enqueueOnlineMove("play", { cardId: card.id }, card, clickAt);
       return;
     }
     const result = playCard(current, card.id, undefined, profile.id);
     if (result.state) {
       animateCard(card, result.state.status === "won" ? "win" : "play", profile.id);
-      animateAddedCards(current, result.state, 180);
+      animateAddedCards(current, result.state, 120);
       commitGame(result.state);
       setSelectedCard(result.state.pendingColorSelection?.playerId === profile.id ? card : null);
     } else setNotice(result.error || "That move is not available.");
   };
 
   const chooseColor = (color: Exclude<Color, "wild">) => {
+    const clickAt = performance.now();
     const current = gameRef.current;
     if (!current) return;
     if (roomId && sessionId) {
-      enqueueOnlineMove("choose_color", { color });
+      enqueueOnlineMove("choose_color", { color }, undefined, clickAt);
       return;
     }
     const next = chooseGameColor(current, profile.id, color);
@@ -2164,11 +2323,64 @@ export default function Home() {
     setSelectedCard(null);
   };
 
-  const handleEndTurn = () => {
+  const handleChooseHandSwap = (targetPlayerId: string) => {
+    const clickAt = performance.now();
     const current = gameRef.current;
     if (!current) return;
     if (roomId && sessionId) {
-      enqueueOnlineMove("end_turn");
+      enqueueOnlineMove("choose_hand_swap_target", { targetPlayerId }, undefined, clickAt);
+      return;
+    }
+    const res = chooseHandSwapTarget(current, profile.id, targetPlayerId);
+    if (res.state) commitGame(res.state);
+    else setNotice(res.error || "Could not swap hands.");
+  };
+
+  const handleKeepHand = () => {
+    const clickAt = performance.now();
+    const current = gameRef.current;
+    if (!current) return;
+    if (roomId && sessionId) {
+      enqueueOnlineMove("keep_hand", {}, undefined, clickAt);
+      return;
+    }
+    const res = keepHand(current, profile.id);
+    if (res.state) commitGame(res.state);
+    else setNotice(res.error || "Could not keep hand.");
+  };
+
+  const handleConfirmHandRotation = () => {
+    const clickAt = performance.now();
+    const current = gameRef.current;
+    if (!current) return;
+    if (roomId && sessionId) {
+      enqueueOnlineMove("confirm_hand_rotation", {}, undefined, clickAt);
+      return;
+    }
+    const res = confirmHandRotation(current, profile.id);
+    if (res.state) commitGame(res.state);
+    else setNotice(res.error || "Could not rotate hands.");
+  };
+
+  const handleSkipHandRotation = () => {
+    const clickAt = performance.now();
+    const current = gameRef.current;
+    if (!current) return;
+    if (roomId && sessionId) {
+      enqueueOnlineMove("skip_hand_rotation", {}, undefined, clickAt);
+      return;
+    }
+    const res = skipHandRotation(current, profile.id);
+    if (res.state) commitGame(res.state);
+    else setNotice(res.error || "Could not continue turn.");
+  };
+
+  const handleEndTurn = () => {
+    const clickAt = performance.now();
+    const current = gameRef.current;
+    if (!current) return;
+    if (roomId && sessionId) {
+      enqueueOnlineMove("end_turn", {}, undefined, clickAt);
       return;
     }
     commitGame(endTurn(current, profile.id));
@@ -2237,8 +2449,9 @@ export default function Home() {
   };
 
   const handleUno = () => {
+    const clickAt = performance.now();
     if (roomId && sessionId) {
-      enqueueOnlineMove("declare_uno");
+      enqueueOnlineMove("declare_uno", {}, undefined, clickAt);
       return;
     }
     const current = gameRef.current;
@@ -2246,10 +2459,11 @@ export default function Home() {
   };
 
   const handleAdminPick = (card: Card) => {
+    const clickAt = performance.now();
     const current = gameRef.current;
     if (!current || !adminAccess || activePlayer(current).id !== profile.id) return;
     if (roomId && sessionId) {
-      enqueueOnlineMove("admin_pick", { cardId: card.id });
+      enqueueOnlineMove("admin_pick", { cardId: card.id }, undefined, clickAt);
       return;
     }
     const result = adminPickCard(current, profile.id, card.id);
@@ -2324,7 +2538,7 @@ export default function Home() {
     void voiceControllerRef.current?.reconnect();
   };
 
-  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} connectionState={connectionState} voice={voiceSnapshot} onJoinVoice={handleJoinVoice} onLeaveVoice={handleLeaveVoice} onToggleVoiceMute={handleToggleVoiceMute} onHostMuteAll={handleHostMuteAll} onReconnectVoice={handleReconnectVoice} tableReactions={tableReactions} onSendReaction={handleSendReaction} />;
+  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} onChooseHandSwap={handleChooseHandSwap} onKeepHand={handleKeepHand} onConfirmHandRotation={handleConfirmHandRotation} onSkipHandRotation={handleSkipHandRotation} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} drawPendingCount={drawPendingCount} deckReshuffling={deckReshuffling} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} connectionState={connectionState} voice={voiceSnapshot} onJoinVoice={handleJoinVoice} onLeaveVoice={handleLeaveVoice} onToggleVoiceMute={handleToggleVoiceMute} onHostMuteAll={handleHostMuteAll} onReconnectVoice={handleReconnectVoice} tableReactions={tableReactions} onSendReaction={handleSendReaction} />;
 
   return <main className={`shell ${view}-view`}>
     <div className="noise" />
@@ -3525,7 +3739,7 @@ function AdminDeckModal({
   );
 }
 
-type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }>; connectionState: "online" | "reconnecting" | "offline"; voice: VoiceSnapshot; onJoinVoice: () => void; onLeaveVoice: () => void; onToggleVoiceMute: () => void; onHostMuteAll: () => void; onReconnectVoice: () => void; tableReactions: TableReactionBroadcast[]; onSendReaction: (kind: TableReactionKind, content: string, stickerId?: string, target?: { id: string; name: string }) => void };
+type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; onChooseHandSwap: (targetPlayerId: string) => void; onKeepHand: () => void; onConfirmHandRotation: () => void; onSkipHandRotation: () => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; drawPendingCount?: number; deckReshuffling?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }>; connectionState: "online" | "reconnecting" | "offline"; voice: VoiceSnapshot; onJoinVoice: () => void; onLeaveVoice: () => void; onToggleVoiceMute: () => void; onHostMuteAll: () => void; onReconnectVoice: () => void; tableReactions: TableReactionBroadcast[]; onSendReaction: (kind: TableReactionKind, content: string, stickerId?: string, target?: { id: string; name: string }) => void };
 
 
 function StopwatchIcon() {
@@ -3811,6 +4025,119 @@ function WildColorWheel({ card, rules, onChoose }: { card: Card; rules: HouseRul
   );
 }
 
+function SevenSwapModal({
+  game,
+  localPlayerId,
+  onSelectTarget,
+  onKeepHand,
+}: {
+  game: GameState;
+  localPlayerId: string;
+  onSelectTarget: (targetId: string) => void;
+  onKeepHand: () => void;
+}) {
+  const targets = getEligibleSwapTargets(game, localPlayerId);
+  return (
+    <motion.div
+      className="uno-modal-backdrop uno-decision-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.14 }}
+    >
+      <motion.section
+        className="uno-decision-card seven-swap-card"
+        role="dialog"
+        aria-label="Choose a player to swap hands with or keep your hand"
+        initial={{ opacity: 0, scale: 0.9, y: 12 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.92, y: 8 }}
+        transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div className="decision-card-kicker">
+          <ArrowLeftRight size={14} />
+          <span>7 · HAND SWAP DECISION</span>
+        </div>
+        <h2>Swap hands with someone?</h2>
+        <p>Select an active player to trade hands with, or keep your current cards.</p>
+
+        <div className="decision-target-list" role="group" aria-label="Active swap targets">
+          {targets.map((player) => (
+            <button
+              key={player.id}
+              type="button"
+              className="decision-target-btn"
+              onClick={() => onSelectTarget(player.id)}
+            >
+              <span className="decision-target-avatar" aria-hidden="true">{player.avatar}</span>
+              <span className="decision-target-meta">
+                <strong>{player.name}</strong>
+                <small>{player.hand.length} {player.hand.length === 1 ? "card" : "cards"}</small>
+              </span>
+              <span className="decision-target-cta">Swap</span>
+            </button>
+          ))}
+        </div>
+
+        <button type="button" className="decision-keep-btn" onClick={onKeepHand}>
+          Keep my hand
+        </button>
+      </motion.section>
+    </motion.div>
+  );
+}
+
+function ZeroRotationModal({
+  game,
+  onConfirm,
+  onSkip,
+}: {
+  game: GameState;
+  onConfirm: () => void;
+  onSkip: () => void;
+}) {
+  const activeCount = game.players.filter((player) => !player.eliminated).length;
+  const isClockwise = game.direction === 1;
+  return (
+    <motion.div
+      className="uno-modal-backdrop uno-decision-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.14 }}
+    >
+      <motion.section
+        className="uno-decision-card zero-rotation-card"
+        role="dialog"
+        aria-label="Choose whether to rotate all active hands"
+        initial={{ opacity: 0, scale: 0.9, y: 12 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.92, y: 8 }}
+        transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+      >
+        <div className="decision-card-kicker">
+          {isClockwise ? <RotateCw size={14} /> : <RotateCcw size={14} />}
+          <span>0 · TABLE ROTATION DECISION</span>
+        </div>
+        <h2>Rotate everyone&apos;s hands?</h2>
+        <p>
+          Pass all {activeCount} active hands {isClockwise ? "clockwise" : "counterclockwise"} around the table, or keep current hands.
+        </p>
+
+        <div className="decision-action-row">
+          <button type="button" className="decision-confirm-btn" onClick={onConfirm}>
+            {isClockwise ? <RotateCw size={15} /> : <RotateCcw size={15} />}
+            <span>Rotate hands</span>
+          </button>
+          <button type="button" className="decision-keep-btn" onClick={onSkip}>
+            Keep hands
+          </button>
+        </div>
+      </motion.section>
+    </motion.div>
+  );
+}
+
 function seatOriginCoords(playerId: string | undefined, game: GameState, profileId: string) {
   if (!playerId || playerId === profileId) {
     return { left: "51%", top: "86%", rotate: -3, scale: 0.9 };
@@ -3877,6 +4204,63 @@ function WildChoosingCenter({ choosingPlayer, isLocalChooser }: { choosingPlayer
           </motion.div>
         </div>
       )}
+    </motion.div>
+  );
+}
+
+function SevenSwapWaitingOverlay({ player }: { player: UnoPlayer }) {
+  return (
+    <motion.div
+      className="decision-wait-overlay swap-wait-overlay"
+      role="status"
+      aria-live="polite"
+      aria-label={`${player.name} is choosing a hand swap`}
+      initial={{ opacity: 0, scale: 0.88 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.92 }}
+      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+    >
+      <div className="decision-wait-aura swap-aura" aria-hidden="true" />
+      <div className="decision-wait-pill">
+        <div className="decision-wait-card-badge card-7" aria-hidden="true">
+          <span className="mini-card-num">7</span>
+          <ArrowLeftRight size={13} className="mini-card-icon" />
+        </div>
+        <span className="decision-wait-avatar" aria-hidden="true">{player.avatar}</span>
+        <span className="decision-wait-text">
+          <strong>{player.name}</strong>{" "}
+          <span>is choosing a hand swap</span>
+        </span>
+      </div>
+    </motion.div>
+  );
+}
+
+function ZeroRotationWaitingOverlay({ player, direction }: { player: UnoPlayer; direction: 1 | -1 }) {
+  const isClockwise = direction === 1;
+  return (
+    <motion.div
+      className="decision-wait-overlay rotation-wait-overlay"
+      role="status"
+      aria-live="polite"
+      aria-label={`${player.name} is deciding whether to rotate hands`}
+      initial={{ opacity: 0, scale: 0.88 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={{ opacity: 0, scale: 0.92 }}
+      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+    >
+      <div className={`decision-wait-aura rotation-aura ${isClockwise ? "cw" : "ccw"}`} aria-hidden="true" />
+      <div className="decision-wait-pill">
+        <div className="decision-wait-card-badge card-0" aria-hidden="true">
+          <span className="mini-card-num">0</span>
+          {isClockwise ? <RotateCw size={13} className="mini-card-icon spin-cw" /> : <RotateCcw size={13} className="mini-card-icon spin-ccw" />}
+        </div>
+        <span className="decision-wait-avatar" aria-hidden="true">{player.avatar}</span>
+        <span className="decision-wait-text">
+          <strong>{player.name}</strong>{" "}
+          <span>is deciding whether to rotate hands</span>
+        </span>
+      </div>
     </motion.div>
   );
 }
@@ -4324,6 +4708,18 @@ function GameBoard(props: GameBoardProps) {
   const largeRoom = isLargeTableMode(game.players.length);
   const opponents = largeRoom ? [] : getOpponentSeats(game.players, profile.id);
   const rotationInfo = useMemo(() => getRotationInfo(game, profile.id), [game, profile.id]);
+  const tableAreaRef = useRef<HTMLElement | null>(null);
+  const drawingCountsByPlayer = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const flight of props.drawFlights) {
+      if ((flight.kind !== "draw" && flight.kind !== "neutral-draw") || !flight.targetId) continue;
+      const targetPlayer = game.players.find((player) => player.id === flight.targetId);
+      if (targetPlayer?.eliminated) continue;
+      const batchTotal = flight.totalCount ?? 1;
+      counts[flight.targetId] = Math.max(counts[flight.targetId] ?? 0, batchTotal);
+    }
+    return counts;
+  }, [props.drawFlights, game.players]);
   const userSeatIndex = game.players.findIndex((player) => player.id === profile.id);
   const partner = !largeRoom && teamMode && game.players.length === 4 && userSeatIndex >= 0
     ? game.players[(userSeatIndex + 2) % 4]
@@ -4419,7 +4815,14 @@ function GameBoard(props: GameBoardProps) {
     }
     setRenameOpen(false);
   };
-  const turnKey = `${active.id}-${game.playedHistory.length}-${game.drawnCardId ?? ""}-${game.pendingColorSelection?.cardId ?? ""}-${game.pendingDraw}-${active.saidUno ? "u" : ""}`;
+  const pendingSwapPlayer = game.status === "playing" && game.pendingHandSwap
+    ? game.players.find((player) => player.id === game.pendingHandSwap?.playerId) ?? null
+    : null;
+  const pendingRotatePlayer = game.status === "playing" && game.pendingHandRotation
+    ? game.players.find((player) => player.id === game.pendingHandRotation?.playerId) ?? null
+    : null;
+  const hasAnyPendingChoice = Boolean(choosingPlayer || pendingSwapPlayer || pendingRotatePlayer);
+  const turnKey = `${active.id}-${game.playedHistory.length}-${game.drawnCardId ?? ""}-${game.pendingColorSelection?.cardId ?? ""}-${game.pendingHandSwap?.cardId ?? ""}-${game.pendingHandRotation?.cardId ?? ""}-${game.pendingDraw}-${active.saidUno ? "u" : ""}`;
   const playOrigin = seatOriginCoords(props.cardFlight?.sourceId, game, profile.id);
   const winFlightKeys = useMemo(() => buildCircularWinKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
   const playArcKeys = useMemo(() => buildPlayArcKeyframes(playOrigin), [playOrigin.left, playOrigin.top, playOrigin.rotate, playOrigin.scale]);
@@ -4461,7 +4864,7 @@ function GameBoard(props: GameBoardProps) {
     const nextLen = game.playedHistory.length;
     prevHistoryLenRef.current = nextLen;
     if (nextLen <= prevLen || game.status === "won") return;
-    const delayMs = props.cardFlight?.kind === "play" ? 420 : 60;
+    const delayMs = props.cardFlight?.kind === "play" ? 200 : 50;
     const impactTimer = window.setTimeout(() => {
       setLandRipple({ id: ++rippleIdRef.current, color: game.currentColor, isWin: false });
     }, delayMs);
@@ -4558,7 +4961,7 @@ function GameBoard(props: GameBoardProps) {
               </button>
               <button
                 type="button"
-                className={"admin-tool-chip deck-chip" + (yourTurn && !game.pendingColorSelection ? " turn-ready" : "")}
+                className={"admin-tool-chip deck-chip" + (yourTurn && !hasAnyPendingChoice ? " turn-ready" : "")}
                 onClick={() => setDeckPickerOpen(true)}
                 title="Choose any card from the live deck"
               >
@@ -4592,7 +4995,7 @@ function GameBoard(props: GameBoardProps) {
         </div>
       </header>
 
-      <section className="uno-table-area">
+      <section className="uno-table-area" ref={tableAreaRef}>
         {largeRoom ? (
           <>
             <LargeTableRoster
@@ -4602,6 +5005,7 @@ function GameBoard(props: GameBoardProps) {
               voiceParticipants={props.voice.participants}
               activeReactions={activeReactionsByPlayer}
               targetedReactions={targetedReactionsByPlayer}
+              drawingCounts={drawingCountsByPlayer}
               onSelectPlayer={(player) => {
                 setChatOpen(false);
                 setProfileReactionText("");
@@ -4644,7 +5048,14 @@ function GameBoard(props: GameBoardProps) {
             const topReaction = targetedReactionsByPlayer[player.id] ?? null;
             const isPickerOpen = profilePickerTarget?.player.id === player.id;
             return (
-              <div className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""} ${topReaction ? "has-top-reaction" : ""}`} key={player.id}>
+              <div
+                className={`opponent-seat seat-${seat} ${isSeatActive ? "seat-active" : ""} ${isSeatWinner ? "seat-winner" : ""} ${isSeatOut ? "seat-eliminated" : ""} ${topReaction ? "has-top-reaction" : ""} ${(drawingCountsByPlayer[player.id] ?? 0) > 0 ? "is-drawing" : ""}`}
+                key={player.id}
+                data-seat-player-id={player.id}
+              >
+                {!isSeatOut && (drawingCountsByPlayer[player.id] ?? 0) > 0 && (
+                  <div className="seat-draw-count-pill" aria-hidden="true">+{drawingCountsByPlayer[player.id]}</div>
+                )}
                 <div
                   className={`opponent-cards ${isSeatActive ? "turn-glow" : ""} ${showVisibleHand ? "team-visible-hand" : ""} ${isAdminRevealed ? "admin-visible-hand" : ""} ${canTogglePeek ? "admin-peekable" : ""}`}
                   aria-hidden={!showVisibleHand && !canTogglePeek}
@@ -4699,9 +5110,14 @@ function GameBoard(props: GameBoardProps) {
 
         <div className="uno-draw-station">
           {yourTurn && game.pendingDraw > 0 && <div className="draw-penalty-hint">DRAW +{game.pendingDraw}</div>}
+          {props.drawPending && (
+            <div className="draw-neutral-pill" role="status">
+              {props.drawPendingCount && props.drawPendingCount > 1 ? `Drawing +${props.drawPendingCount}...` : "Drawing..."}
+            </div>
+          )}
           <button
             disabled={!canDraw(game, profile.id) || props.drawPending}
-            className={"uno-draw-pile" + (yourTurn && canDraw(game, profile.id) && !props.drawPending ? " ready" : "")}
+            className={"uno-draw-pile" + (yourTurn && canDraw(game, profile.id) && !props.drawPending ? " ready" : "") + (props.drawPending ? " drawing-pulse" : "") + (props.deckReshuffling ? " reshuffling" : "")}
             onClick={props.onDraw}
             title={`Draw pile (${game.drawPile.length} cards left)`}
             aria-label={game.pendingDraw ? "Draw " + game.pendingDraw + " penalty cards" : `Draw a card (${game.drawPile.length} left)`}
@@ -4721,6 +5137,16 @@ function GameBoard(props: GameBoardProps) {
                 key={`wild-choosing-${game.pendingColorSelection?.cardId ?? choosingPlayer.id}`}
                 choosingPlayer={choosingPlayer}
                 isLocalChooser={choosingPlayer.id === profile.id}
+              />
+            )}
+            {!choosingPlayer && pendingSwapPlayer && pendingSwapPlayer.id !== profile.id && (
+              <SevenSwapWaitingOverlay key={`swap-wait-${pendingSwapPlayer.id}`} player={pendingSwapPlayer} />
+            )}
+            {!choosingPlayer && !pendingSwapPlayer && pendingRotatePlayer && pendingRotatePlayer.id !== profile.id && (
+              <ZeroRotationWaitingOverlay
+                key={`rotate-wait-${pendingRotatePlayer.id}`}
+                player={pendingRotatePlayer}
+                direction={game.direction}
               />
             )}
           </AnimatePresence>
@@ -4793,8 +5219,12 @@ function GameBoard(props: GameBoardProps) {
                 className="self-pill"
               />
             </div>
+            {!isUserOut && (drawingCountsByPlayer[profile.id] ?? 0) > 0 && (
+              <div className="self-draw-count-pill" aria-hidden="true">+{drawingCountsByPlayer[profile.id]}</div>
+            )}
             <div
               className={`hand ${yourTurn ? "my-turn-hand" : ""}`}
+              data-self-hand-target="true"
               style={{
                 "--hand-overlap": user.hand.length >= 13
                   ? "clamp(-42px, -3.2vw, -30px)"
@@ -4826,8 +5256,8 @@ function GameBoard(props: GameBoardProps) {
                         layout
                         initial={{ opacity: 1, y: 0 }}
                         animate={{ opacity: 1, y: archLift, rotate: (index - handCenter) * spreadDeg }}
-                        exit={{ opacity: 0, scale: 0.7, y: -18, transition: { duration: 0.16 } }}
-                        transition={{ type: "spring", stiffness: 250, damping: 22, delay: index * 0.01 }}
+                        exit={{ opacity: 0, scale: 0.78, y: -22, transition: { duration: 0.06 } }}
+                        transition={{ type: "spring", stiffness: 520, damping: 36, delay: 0 }}
                         style={{ zIndex: index + 1 }}
                       >
                         <CardView card={card} playable={yourTurn && canPlay(card, game, profile.id)} onClick={() => props.onPlay(card)} />
@@ -4838,6 +5268,29 @@ function GameBoard(props: GameBoardProps) {
               )}
             </div>
           </div>
+        </div>
+
+        <div className="room-public-messages" aria-live="polite" aria-label="Public room messages">
+          <AnimatePresence>
+            {props.tableReactions.slice(-3).map((rxn) => {
+              const sticker = rxn.kind === "sticker" ? findTableSticker(rxn.stickerId) : undefined;
+              const text = sticker ? `${sticker.badge} ${sticker.title}` : rxn.content;
+              return (
+                <motion.div
+                  key={`pub-${rxn.reactionId}`}
+                  className="room-public-msg-pill"
+                  initial={{ opacity: 0, x: -12, scale: 0.94 }}
+                  animate={{ opacity: 1, x: 0, scale: 1 }}
+                  exit={{ opacity: 0, x: -10, scale: 0.94 }}
+                  transition={{ duration: 0.16 }}
+                >
+                  <span className="room-public-msg-avatar" aria-hidden="true">{rxn.actorAvatar}</span>
+                  <strong>{rxn.actorName}:</strong>{" "}
+                  <span>{text}</span>
+                </motion.div>
+              );
+            })}
+          </AnimatePresence>
         </div>
 
         <div className="game-chat-area">
@@ -4922,13 +5375,13 @@ function GameBoard(props: GameBoardProps) {
                 : { ...playArcKeys, x: "-50%", y: "-50%", opacity: 1 }}
             exit={flightIsDraw ? { top: "88%", scale: 0.62, opacity: 0 } : { scale: 1.06, opacity: 0 }}
             transition={flightIsWin
-              ? { duration: 0.54, ease: [0.32, 0.08, 0.24, 1] }
-              : { duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
+              ? { duration: 0.48, ease: [0.32, 0.08, 0.24, 1] }
+              : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
           >
             <CardView card={props.cardFlight.card} small />
           </motion.div>
         </AnimatePresence>}
-        <DrawCardFlights flights={props.drawFlights} game={game} profileId={profile.id} />
+        <DrawCardFlights flights={props.drawFlights} game={game} profileId={profile.id} tableAreaRef={tableAreaRef} />
         <GameActionEffects game={game} profileId={profile.id} />
         <TableReactionLayer reactions={props.tableReactions} game={game} profileId={profile.id} largeRoom={largeRoom} />
         <AnimatePresence>
@@ -5004,7 +5457,7 @@ function GameBoard(props: GameBoardProps) {
         {props.adminAccess && deckPickerOpen && (
           <AdminDeckModal
             game={game}
-            canPick={yourTurn && !game.pendingColorSelection}
+            canPick={yourTurn && !hasAnyPendingChoice}
             onPick={props.onAdminPick}
             onClose={() => setDeckPickerOpen(false)}
           />
@@ -5025,13 +5478,38 @@ function GameBoard(props: GameBoardProps) {
           {pendingWildCard && (
             <WildColorWheel card={pendingWildCard} rules={game.rules} onChoose={props.chooseColor} />
           )}
+          {!pendingWildCard && game.status === "playing" && game.pendingHandSwap?.playerId === profile.id && (
+            <SevenSwapModal
+              game={game}
+              localPlayerId={profile.id}
+              onSelectTarget={props.onChooseHandSwap}
+              onKeepHand={props.onKeepHand}
+            />
+          )}
+          {!pendingWildCard && game.status === "playing" && game.pendingHandRotation?.playerId === profile.id && (
+            <ZeroRotationModal
+              game={game}
+              onConfirm={props.onConfirmHandRotation}
+              onSkip={props.onSkipHandRotation}
+            />
+          )}
         </AnimatePresence>
       </section>
     </main>
   );
 }
 
-function DrawCardFlights({ flights, game, profileId }: { flights: CardFlight[]; game: GameState; profileId: string }) {
+function DrawCardFlights({
+  flights,
+  game,
+  profileId,
+  tableAreaRef,
+}: {
+  flights: CardFlight[];
+  game: GameState;
+  profileId: string;
+  tableAreaRef?: { current: HTMLElement | null };
+}) {
   const isLarge = game.players.length > 4;
   const opponents = isLarge ? [] : getOpponentSeats(game.players, profileId);
   const opponentTargets: Record<1 | 2 | 3, { left: string; top: string }> = {
@@ -5040,26 +5518,89 @@ function DrawCardFlights({ flights, game, profileId }: { flights: CardFlight[]; 
     3: { left: "79%", top: "53%" },
   };
 
+  const resolveTarget = (targetId: string | undefined, isSelf: boolean, seat?: 1 | 2 | 3): { left: string; top: string } | null => {
+    const container = tableAreaRef?.current;
+    if (container && targetId) {
+      const containerRect = container.getBoundingClientRect();
+      if (containerRect.width > 0 && containerRect.height > 0) {
+        let targetEl: Element | null = null;
+        if (isSelf) {
+          targetEl = container.querySelector('[data-self-hand-target="true"]');
+        } else if (isLarge) {
+          targetEl = container.querySelector(`[data-player-tile-id="${targetId}"]`);
+        } else {
+          targetEl =
+            container.querySelector(`[data-seat-player-id="${targetId}"] .game-avatar-shell`) ||
+            container.querySelector(`[data-seat-player-id="${targetId}"]`);
+        }
+        if (targetEl) {
+          const rect = targetEl.getBoundingClientRect();
+          const cx = ((rect.left + rect.width / 2 - containerRect.left) / containerRect.width) * 100;
+          const cy = ((rect.top + rect.height / 2 - containerRect.top) / containerRect.height) * 100;
+          return {
+            left: `${Math.max(8, Math.min(92, cx)).toFixed(2)}%`,
+            top: `${Math.max(8, Math.min(92, cy)).toFixed(2)}%`,
+          };
+        }
+      }
+    }
+
+    if (isSelf) return { left: "51%", top: "86%" };
+    if (isLarge && targetId) {
+      const idx = Math.max(0, game.players.findIndex((p) => p.id === targetId));
+      const cols = Math.min(5, Math.max(2, game.players.length));
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      return {
+        left: `${Math.round(18 + (col / Math.max(1, cols - 1)) * 64)}%`,
+        top: `${Math.round(14 + Math.min(2, row) * 6)}%`,
+      };
+    }
+    if (seat) return opponentTargets[seat];
+    return null;
+  };
+
   return <div className="draw-flight-layer" aria-hidden="true">
     <AnimatePresence>
       {flights.map((flight) => {
+        const targetPlayer = flight.targetId
+          ? game.players.find((player) => player.id === flight.targetId)
+          : undefined;
+        if (targetPlayer?.eliminated) return null;
+
         const isSelf = flight.targetId === profileId;
+        if (isSelf && flight.kind === "draw" && flight.card.id.startsWith("hidden-")) {
+          return null;
+        }
         const opponent = opponents.find(({ player }) => player.id === flight.targetId);
-        let target: { left: string; top: string };
-        if (isSelf) target = { left: "51%", top: "86%" };
-        else if (isLarge && flight.targetId) target = { left: "50%", top: "17%" };
-        else if (opponent) target = opponentTargets[opponent.seat];
-        else return null;
-        const showFront = isSelf && flight.kind !== "deal";
+        const target = resolveTarget(flight.targetId, isSelf, opponent?.seat);
+        if (!target) return null;
+
+        const isNeutral = flight.kind === "neutral-draw";
+        const showFront = !isNeutral && (flight.showFace ?? (isSelf && flight.kind !== "deal" && !flight.card.id.startsWith("hidden-")));
+        const midTilt = (flight.batchIndex ?? 0) % 2 === 0 ? -7 : 7;
+
         return <motion.div
           key={flight.id}
-          className={`uno-card-flight draw-flight ${isSelf ? "draw-to-self" : "draw-to-opponent"}`}
-          initial={{ left: "var(--draw-pile-x)", top: "var(--draw-pile-y)", x: "-50%", y: "-50%", scale: 0.68, rotate: -14, opacity: 0 }}
-          animate={{ ...target, x: "-50%", y: "-50%", scale: isSelf ? 0.65 : 0.34, rotate: 0, opacity: 1 }}
+          className={`uno-card-flight draw-flight ${isSelf ? "draw-to-self" : isLarge ? "draw-to-roster" : "draw-to-opponent"} ${isNeutral ? "is-neutral" : ""}`}
+          initial={{ left: "var(--draw-pile-x)", top: "var(--draw-pile-y)", x: "-50%", y: "-50%", scale: 0.68, rotate: -14, opacity: 0.2 }}
+          animate={{
+            left: target.left,
+            top: target.top,
+            x: "-50%",
+            y: "-50%",
+            scale: [0.68, isSelf ? 0.88 : isLarge ? 0.48 : 0.56, isSelf ? 0.68 : isLarge ? 0.3 : 0.36],
+            rotate: [-14, midTilt, 0],
+            opacity: [0.35, 1, 0.96],
+          }}
           exit={{ scale: 0.2, opacity: 0 }}
-          transition={{ duration: 0.38, delay: flight.delay ?? 0, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: isSelf ? 0.28 : 0.33, delay: flight.delay ?? 0, ease: [0.22, 1, 0.36, 1] }}
         >
-          {showFront ? <CardView card={flight.card} small /> : <CardBack className="flight-card-back" />}
+          {isNeutral
+            ? <div className="draw-flight-neutral-card" />
+            : showFront
+              ? <CardView card={flight.card} small />
+              : <CardBack className="flight-card-back" />}
         </motion.div>;
       })}
     </AnimatePresence>
@@ -5072,14 +5613,14 @@ function GameActionEffects({ game, profileId }: { game: GameState; profileId: st
 
   useEffect(() => {
     const actionKinds = ["skip", "skipAll", "drawAll", "drawPile", "reverse", "draw2", "draw4", "wild4", "draw6", "draw10"];
-    if (!lastCard || !game.lastPlayerId || game.status === "won" || game.pendingColorSelection || !actionKinds.includes(lastCard.kind)) {
+    if (!lastCard || !game.lastPlayerId || game.status === "won" || game.pendingColorSelection || game.pendingHandSwap || game.pendingHandRotation || !actionKinds.includes(lastCard.kind)) {
       setEffectCard(null);
       return;
     }
     setEffectCard(lastCard);
     const timer = window.setTimeout(() => setEffectCard(null), 1600);
     return () => window.clearTimeout(timer);
-  }, [lastCard?.id, game.lastPlayerId, game.status, game.pendingColorSelection]);
+  }, [lastCard?.id, game.lastPlayerId, game.status, game.pendingColorSelection, game.pendingHandSwap, game.pendingHandRotation]);
 
   const isCurrentEffect = !!effectCard && effectCard.id === lastCard?.id && !!game.lastPlayerId && game.status === "playing";
   const playerCount = game.players.length;

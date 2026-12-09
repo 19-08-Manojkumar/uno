@@ -5,6 +5,11 @@ export type BroadcastGameActionKind =
   | "draw"
   | "play"
   | "choose_color"
+  | "choose_hand_swap"
+  | "choose_hand_swap_target"
+  | "keep_hand"
+  | "confirm_hand_rotation"
+  | "skip_hand_rotation"
   | "end_turn"
   | "declare_uno"
   | "timeout"
@@ -41,6 +46,8 @@ export type RoomActionBroadcast = {
   pendingDraw: number;
   pendingKind?: GameState["pendingKind"];
   pendingColorSelection?: GameState["pendingColorSelection"];
+  pendingHandSwap?: GameState["pendingHandSwap"];
+  pendingHandRotation?: GameState["pendingHandRotation"];
   unoPendingPlayerId?: string;
   lastPlayerId?: string;
   topDiscard?: Card;
@@ -89,6 +96,15 @@ export function roomChannelName(roomId: string): string {
   return `room:${roomId}`;
 }
 
+export function sanitizeReactionContent(raw: string, maxLength = 32): string {
+  return raw
+    .replace(/<\/?[a-zA-Z!/?][^>]*>/g, "")
+    .replace(/[\u0000-\u001F\u007F<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
 export function buildTableReactionBroadcast(params: {
   roomId: string;
   actorId: string;
@@ -106,21 +122,21 @@ export function buildTableReactionBroadcast(params: {
     ? params.targetId.trim().slice(0, 64)
     : undefined;
   const targetName = targetId && typeof params.targetName === "string" && params.targetName.trim()
-    ? params.targetName.trim().slice(0, 18)
+    ? sanitizeReactionContent(params.targetName, 18) || undefined
     : undefined;
   return {
     type: "table_reaction",
     reactionId: params.reactionId ?? `rxn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     roomId: params.roomId,
     actorId: params.actorId,
-    actorName: params.actorName.trim().slice(0, 18) || "Player",
+    actorName: sanitizeReactionContent(params.actorName, 18) || "Player",
     actorAvatar: params.actorAvatar,
     targetId,
     targetName,
     kind: params.kind,
-    content: params.content.trim().slice(0, 32),
+    content: sanitizeReactionContent(params.content, 32),
     stickerId: params.stickerId ? params.stickerId.slice(0, 24) : undefined,
-    createdAt: params.createdAt ?? Date.now(),
+    createdAt: typeof params.createdAt === "number" && Number.isFinite(params.createdAt) ? params.createdAt : Date.now(),
   };
 }
 
@@ -129,14 +145,20 @@ export function isTableReactionBroadcast(payload: unknown): payload is TableReac
   const candidate = payload as Partial<TableReactionBroadcast>;
   const validTargetId = candidate.targetId === undefined || (typeof candidate.targetId === "string" && candidate.targetId.length > 0 && candidate.targetId.length <= 64);
   const validTargetName = candidate.targetName === undefined || typeof candidate.targetName === "string";
+  const cleaned = typeof candidate.content === "string" ? sanitizeReactionContent(candidate.content, 32) : "";
   return (
     candidate.type === "table_reaction" &&
+    typeof candidate.roomId === "string" &&
+    candidate.roomId.length > 0 &&
     typeof candidate.reactionId === "string" &&
+    candidate.reactionId.length > 0 &&
     typeof candidate.actorId === "string" &&
+    candidate.actorId.length > 0 &&
     typeof candidate.actorName === "string" &&
     typeof candidate.actorAvatar === "string" &&
-    typeof candidate.content === "string" &&
-    candidate.content.length > 0 &&
+    typeof candidate.createdAt === "number" &&
+    Number.isFinite(candidate.createdAt) &&
+    cleaned.length > 0 &&
     validTargetId &&
     validTargetName &&
     (candidate.kind === "emoji" || candidate.kind === "sticker" || candidate.kind === "text")
@@ -188,6 +210,8 @@ export function buildRoomActionBroadcast(params: {
     pendingDraw: nextState.pendingDraw,
     pendingKind: nextState.pendingKind,
     pendingColorSelection: nextState.pendingColorSelection ? { ...nextState.pendingColorSelection } : undefined,
+    pendingHandSwap: nextState.pendingHandSwap ? { ...nextState.pendingHandSwap } : undefined,
+    pendingHandRotation: nextState.pendingHandRotation ? { ...nextState.pendingHandRotation } : undefined,
     unoPendingPlayerId: nextState.unoPendingPlayerId,
     lastPlayerId: nextState.lastPlayerId,
     topDiscard: nextState.discardPile[nextState.discardPile.length - 1],
