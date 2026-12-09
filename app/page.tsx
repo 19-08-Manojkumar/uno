@@ -17,7 +17,7 @@ import { VoiceControlBar } from "../components/VoiceControlBar";
 type View = "home" | "create" | "join" | "lobby" | "game";
 type Profile = PlayerProfile;
 type RoomPlayer = Profile & { ready: boolean; host?: boolean; connected?: boolean };
-type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "neutral-draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number; showFace?: boolean; totalCount?: number; batchIndex?: number };
+type CardFlight = { card: Card; id: number; kind: "play" | "draw" | "neutral-draw" | "deal" | "win"; targetId?: string; sourceId?: string; delay?: number; durationSec?: number; showFace?: boolean; totalCount?: number; batchIndex?: number };
 type OnlineSnapshot = { sessionId: string; version: number; turnStartedAt: string; state: GameState; adminAccess?: boolean };
 type ActionPerfRecord = {
   actionId: string;
@@ -1111,6 +1111,7 @@ export default function Home() {
   const [drawPendingCount, setDrawPendingCount] = useState(0);
   const drawPending = drawPendingCount > 0;
   const [deckReshuffling, setDeckReshuffling] = useState(false);
+  const [landingHiddenCardIds, setLandingHiddenCardIds] = useState<string[]>([]);
 
   const clearTableReactions = useCallback(() => {
     reactionTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -1157,6 +1158,9 @@ export default function Home() {
 
   const commitGame = (next: GameState) => {
     setDrawFlights((current) => filterActiveDrawFlights(current, next));
+    if (next.players.find((player) => player.id === profileRef.current.id)?.eliminated) {
+      setLandingHiddenCardIds([]);
+    }
     gameRef.current = next;
     setGame(next);
   };
@@ -1175,6 +1179,7 @@ export default function Home() {
     setPendingActionCount(0);
     setDrawPendingCount(0);
     setDeckReshuffling(false);
+    setLandingHiddenCardIds([]);
     setSessionId(null);
     setRoom("");
     setRoomId(null);
@@ -1738,6 +1743,7 @@ export default function Home() {
           setSelectedCard(null);
           setCardFlight(null);
           setDrawFlights([]);
+          setLandingHiddenCardIds([]);
           setRoundStartedAt(Date.now());
           setDealPhase(false);
           setView("game");
@@ -1758,6 +1764,7 @@ export default function Home() {
     setSelectedCard(null);
     setCardFlight(null);
     setDrawFlights([]);
+    setLandingHiddenCardIds([]);
     setRoundStartedAt(Date.now());
     const useQuickDeal = selectedPlayers.length > 4;
     setDealPhase(!useQuickDeal);
@@ -1780,6 +1787,7 @@ export default function Home() {
       kind: "neutral-draw",
       targetId,
       delay: 0,
+      durationSec: 0.42,
       showFace: false,
       totalCount: Math.max(1, expectedCount),
       batchIndex: 0,
@@ -1790,7 +1798,7 @@ export default function Home() {
     ]);
     window.setTimeout(() => {
       setDrawFlights((current) => current.filter((item) => item.id !== flight.id));
-    }, 650);
+    }, 520);
   };
 
   const animateAddedCards = (before: GameState, after: GameState, initialDelay = 0) => {
@@ -1798,7 +1806,14 @@ export default function Home() {
       setDeckReshuffling(true);
       window.setTimeout(() => setDeckReshuffling(false), 450);
     }
-    const planned = planDrawFlights(before, after, profileRef.current.id, initialDelay, 85);
+    const rawAddedCount = after.players.reduce((total, afterPlayer) => {
+      if (afterPlayer.eliminated) return total;
+      const prevPlayer = before.players.find((item) => item.id === afterPlayer.id);
+      return total + Math.max(0, afterPlayer.hand.length - (prevPlayer?.hand.length ?? 0));
+    }, 0);
+    const staggerMs = rawAddedCount >= 6 ? 46 : 60;
+    const flightDurationSec = rawAddedCount >= 6 ? 0.3 : 0.33;
+    const planned = planDrawFlights(before, after, profileRef.current.id, initialDelay, staggerMs);
     if (planned.length === 0) {
       setDrawFlights((current) => filterActiveDrawFlights(current, after));
       return;
@@ -1809,10 +1824,33 @@ export default function Home() {
       kind: "draw",
       targetId: plan.targetId,
       delay: plan.delaySec,
+      durationSec: flightDurationSec,
       showFace: plan.showFace,
       totalCount: plan.totalCount,
       batchIndex: plan.batchIndex,
     }));
+
+    const localRevealPlans = planned.filter(
+      (plan) => plan.showFace && !plan.card.id.startsWith("hidden-"),
+    );
+    if (localRevealPlans.length > 0) {
+      const revealIds = localRevealPlans.map((plan) => plan.card.id);
+      setLandingHiddenCardIds((current) => Array.from(new Set([...current, ...revealIds])));
+      localRevealPlans.forEach((plan) => {
+        const revealAtMs = Math.max(
+          110,
+          Math.round(plan.delaySec * 1000 + flightDurationSec * 1000 - 45),
+        );
+        window.setTimeout(() => {
+          setLandingHiddenCardIds((current) =>
+            current.includes(plan.card.id)
+              ? current.filter((id) => id !== plan.card.id)
+              : current,
+          );
+        }, revealAtMs);
+      });
+    }
+
     setDrawFlights((current) => [
       ...filterActiveDrawFlights(
         current.filter((item) => item.kind !== "neutral-draw"),
@@ -1822,9 +1860,13 @@ export default function Home() {
     ]);
     const maxDelayMs = Math.max(...planned.map((plan) => Math.round(plan.delaySec * 1000)));
     const ids = new Set(flights.map((flight) => flight.id));
+    const revealSet = new Set(localRevealPlans.map((plan) => plan.card.id));
     window.setTimeout(() => {
       setDrawFlights((current) => current.filter((flight) => !ids.has(flight.id)));
-    }, maxDelayMs + 520);
+      if (revealSet.size > 0) {
+        setLandingHiddenCardIds((current) => current.filter((id) => !revealSet.has(id)));
+      }
+    }, maxDelayMs + Math.round(flightDurationSec * 1000) + 90);
   };
 
   const handleDraw = () => {
@@ -1935,6 +1977,7 @@ export default function Home() {
           inFlightActionRef.current = null;
           setPendingActionCount(0);
           setDrawPendingCount(0);
+          setLandingHiddenCardIds([]);
           sessionVersionRef.current = -1;
           animatedBroadcastDrawVersionRef.current = -1;
         }
@@ -2156,6 +2199,7 @@ export default function Home() {
           setDrawPendingCount(0);
           setSelectedCard(null);
           setCardFlight(null);
+          setLandingHiddenCardIds([]);
           setDrawFlights((flights) => flights.filter((flight) => flight.kind !== "neutral-draw"));
 
           const rollback = confirmedSnapshotRef.current;
@@ -2538,7 +2582,7 @@ export default function Home() {
     void voiceControllerRef.current?.reconnect();
   };
 
-  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} onChooseHandSwap={handleChooseHandSwap} onKeepHand={handleKeepHand} onConfirmHandRotation={handleConfirmHandRotation} onSkipHandRotation={handleSkipHandRotation} cardFlight={cardFlight} drawFlights={drawFlights} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} drawPendingCount={drawPendingCount} deckReshuffling={deckReshuffling} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} connectionState={connectionState} voice={voiceSnapshot} onJoinVoice={handleJoinVoice} onLeaveVoice={handleLeaveVoice} onToggleVoiceMute={handleToggleVoiceMute} onHostMuteAll={handleHostMuteAll} onReconnectVoice={handleReconnectVoice} tableReactions={tableReactions} onSendReaction={handleSendReaction} />;
+  if (view === "game" && game) return <GameBoard game={game} profile={profile} muted={muted} setMuted={setMuted} onBack={leaveToHome} onPlay={handlePlay} onDraw={handleDraw} onEndTurn={handleEndTurn} onTimeout={handleTimeout} onUno={handleUno} onRematch={startRound} notice={notice} selectedCard={selectedCard} chooseColor={chooseColor} onChooseHandSwap={handleChooseHandSwap} onKeepHand={handleKeepHand} onConfirmHandRotation={handleConfirmHandRotation} onSkipHandRotation={handleSkipHandRotation} cardFlight={cardFlight} drawFlights={drawFlights} landingHiddenCardIds={landingHiddenCardIds} dealPhase={dealPhase} teamMode={teamMode} roundStartedAt={roundStartedAt} serverTurnStartedAt={serverTurnStartedAt} pendingAction={pendingActionCount > 0} drawPending={drawPending} drawPendingCount={drawPendingCount} deckReshuffling={deckReshuffling} isHost={!roomHostId || profile.id === roomHostId} adminAccess={adminAccess} onAdminPick={handleAdminPick} onQuickRename={handleQuickRename} connectionState={connectionState} voice={voiceSnapshot} onJoinVoice={handleJoinVoice} onLeaveVoice={handleLeaveVoice} onToggleVoiceMute={handleToggleVoiceMute} onHostMuteAll={handleHostMuteAll} onReconnectVoice={handleReconnectVoice} tableReactions={tableReactions} onSendReaction={handleSendReaction} />;
 
   return <main className={`shell ${view}-view`}>
     <div className="noise" />
@@ -3739,7 +3783,7 @@ function AdminDeckModal({
   );
 }
 
-type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; onChooseHandSwap: (targetPlayerId: string) => void; onKeepHand: () => void; onConfirmHandRotation: () => void; onSkipHandRotation: () => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; drawPendingCount?: number; deckReshuffling?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }>; connectionState: "online" | "reconnecting" | "offline"; voice: VoiceSnapshot; onJoinVoice: () => void; onLeaveVoice: () => void; onToggleVoiceMute: () => void; onHostMuteAll: () => void; onReconnectVoice: () => void; tableReactions: TableReactionBroadcast[]; onSendReaction: (kind: TableReactionKind, content: string, stickerId?: string, target?: { id: string; name: string }) => void };
+type GameBoardProps = { game: GameState; profile: Profile; muted: boolean; setMuted: (v: boolean) => void; onBack: () => void; onPlay: (c: Card) => void; onDraw: () => void; onEndTurn: () => void; onTimeout: () => void; onUno: () => void; onRematch: () => void; notice: string; selectedCard: Card | null; chooseColor: (c: Exclude<Color, "wild">) => void; onChooseHandSwap: (targetPlayerId: string) => void; onKeepHand: () => void; onConfirmHandRotation: () => void; onSkipHandRotation: () => void; cardFlight: CardFlight | null; drawFlights: CardFlight[]; landingHiddenCardIds?: string[]; dealPhase: boolean; teamMode: boolean; roundStartedAt: number | null; serverTurnStartedAt?: string | null; pendingAction?: boolean; drawPending?: boolean; drawPendingCount?: number; deckReshuffling?: boolean; isHost?: boolean; adminAccess: boolean; onAdminPick: (c: Card) => void; onQuickRename: (value: string) => Promise<{ ok: boolean; error?: string; mode?: "unlocked" | "profile" }>; connectionState: "online" | "reconnecting" | "offline"; voice: VoiceSnapshot; onJoinVoice: () => void; onLeaveVoice: () => void; onToggleVoiceMute: () => void; onHostMuteAll: () => void; onReconnectVoice: () => void; tableReactions: TableReactionBroadcast[]; onSendReaction: (kind: TableReactionKind, content: string, stickerId?: string, target?: { id: string; name: string }) => void };
 
 
 function StopwatchIcon() {
@@ -4720,6 +4764,10 @@ function GameBoard(props: GameBoardProps) {
     }
     return counts;
   }, [props.drawFlights, game.players]);
+  const landingHiddenSet = useMemo(
+    () => new Set(props.landingHiddenCardIds ?? []),
+    [props.landingHiddenCardIds],
+  );
   const userSeatIndex = game.players.findIndex((player) => player.id === profile.id);
   const partner = !largeRoom && teamMode && game.players.length === 4 && userSeatIndex >= 0
     ? game.players[(userSeatIndex + 2) % 4]
@@ -5246,25 +5294,24 @@ function GameBoard(props: GameBoardProps) {
                   </div>
                 </div>
               ) : (
-                <AnimatePresence>
-                  {user.hand.map((card, index) => {
-                    const spreadDeg = user.hand.length >= 11 ? 1.2 : user.hand.length >= 9 ? 1.55 : 2.0;
-                    const archLift = Math.pow(Math.abs(index - handCenter), 1.35) * (user.hand.length >= 11 ? 1.5 : 2.2);
-                    return (
-                      <motion.div
-                        key={card.id}
-                        layout
-                        initial={{ opacity: 1, y: 0 }}
-                        animate={{ opacity: 1, y: archLift, rotate: (index - handCenter) * spreadDeg }}
-                        exit={{ opacity: 0, scale: 0.78, y: -22, transition: { duration: 0.06 } }}
-                        transition={{ type: "spring", stiffness: 520, damping: 36, delay: 0 }}
-                        style={{ zIndex: index + 1 }}
-                      >
-                        <CardView card={card} playable={yourTurn && canPlay(card, game, profile.id)} onClick={() => props.onPlay(card)} />
-                      </motion.div>
-                    );
-                  })}
-                </AnimatePresence>
+                user.hand.map((card, index) => {
+                  const spreadDeg = user.hand.length >= 11 ? 1.2 : user.hand.length >= 9 ? 1.55 : 2.0;
+                  const archLift = Math.pow(Math.abs(index - handCenter), 1.35) * (user.hand.length >= 11 ? 1.5 : 2.2);
+                  const isLandingHidden = landingHiddenSet.has(card.id);
+                  const angle = (index - handCenter) * spreadDeg;
+                  return (
+                    <div
+                      key={card.id}
+                      className={`hand-card-slot${isLandingHidden ? " is-landing-hidden" : ""}`}
+                      style={{
+                        zIndex: index + 1,
+                        transform: `translate3d(0, ${archLift.toFixed(1)}px, 0) rotate(${angle.toFixed(2)}deg) scale(${isLandingHidden ? 0.9 : 1})`,
+                      }}
+                    >
+                      <CardView card={card} playable={yourTurn && canPlay(card, game, profile.id)} onClick={() => props.onPlay(card)} />
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -5511,100 +5558,191 @@ function DrawCardFlights({
   tableAreaRef?: { current: HTMLElement | null };
 }) {
   const isLarge = game.players.length > 4;
-  const opponents = isLarge ? [] : getOpponentSeats(game.players, profileId);
-  const opponentTargets: Record<1 | 2 | 3, { left: string; top: string }> = {
-    1: { left: "58%", top: "13.5%" },
-    2: { left: "21%", top: "53%" },
-    3: { left: "79%", top: "53%" },
-  };
+  const opponents = useMemo(
+    () => (isLarge ? [] : getOpponentSeats(game.players, profileId)),
+    [isLarge, game.players, profileId],
+  );
 
-  const resolveTarget = (targetId: string | undefined, isSelf: boolean, seat?: 1 | 2 | 3): { left: string; top: string } | null => {
-    const container = tableAreaRef?.current;
-    if (container && targetId) {
-      const containerRect = container.getBoundingClientRect();
-      if (containerRect.width > 0 && containerRect.height > 0) {
-        let targetEl: Element | null = null;
-        if (isSelf) {
-          targetEl = container.querySelector('[data-self-hand-target="true"]');
-        } else if (isLarge) {
-          targetEl = container.querySelector(`[data-player-tile-id="${targetId}"]`);
-        } else {
-          targetEl =
-            container.querySelector(`[data-seat-player-id="${targetId}"] .game-avatar-shell`) ||
-            container.querySelector(`[data-seat-player-id="${targetId}"]`);
-        }
-        if (targetEl) {
-          const rect = targetEl.getBoundingClientRect();
-          const cx = ((rect.left + rect.width / 2 - containerRect.left) / containerRect.width) * 100;
-          const cy = ((rect.top + rect.height / 2 - containerRect.top) / containerRect.height) * 100;
-          return {
-            left: `${Math.max(8, Math.min(92, cx)).toFixed(2)}%`,
-            top: `${Math.max(8, Math.min(92, cy)).toFixed(2)}%`,
-          };
-        }
+  const computedFlights = useMemo(() => {
+    if (flights.length === 0) return [];
+    const opponentFallbackRatios: Record<1 | 2 | 3, { rx: number; ry: number }> = {
+      1: { rx: 0.58, ry: 0.135 },
+      2: { rx: 0.21, ry: 0.53 },
+      3: { rx: 0.79, ry: 0.53 },
+    };
+
+    const container = tableAreaRef?.current ?? null;
+    const containerRect = container?.getBoundingClientRect();
+    const hasBox = Boolean(container && containerRect && containerRect.width > 0 && containerRect.height > 0);
+    const width = containerRect?.width || 1000;
+    const height = containerRect?.height || 700;
+
+    let originX = width * 0.34;
+    let originY = height * 0.28;
+    if (hasBox && container && containerRect) {
+      const pileEl = container.querySelector(".uno-draw-pile") || container.querySelector(".uno-draw-station");
+      if (pileEl) {
+        const pileRect = pileEl.getBoundingClientRect();
+        originX = pileRect.left + pileRect.width / 2 - containerRect.left;
+        originY = pileRect.top + pileRect.height / 2 - containerRect.top;
       }
     }
 
-    if (isSelf) return { left: "51%", top: "86%" };
-    if (isLarge && targetId) {
-      const idx = Math.max(0, game.players.findIndex((p) => p.id === targetId));
-      const cols = Math.min(5, Math.max(2, game.players.length));
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      return {
-        left: `${Math.round(18 + (col / Math.max(1, cols - 1)) * 64)}%`,
-        top: `${Math.round(14 + Math.min(2, row) * 6)}%`,
-      };
-    }
-    if (seat) return opponentTargets[seat];
-    return null;
-  };
+    const baseTargetCache = new Map<string, { x: number; y: number } | null>();
+    const resolveBaseTarget = (targetId: string | undefined, isSelf: boolean, seat?: 1 | 2 | 3) => {
+      if (!targetId) return null;
+      if (baseTargetCache.has(targetId)) return baseTargetCache.get(targetId) ?? null;
 
-  return <div className="draw-flight-layer" aria-hidden="true">
-    <AnimatePresence>
-      {flights.map((flight) => {
-        const targetPlayer = flight.targetId
-          ? game.players.find((player) => player.id === flight.targetId)
-          : undefined;
-        if (targetPlayer?.eliminated) return null;
-
-        const isSelf = flight.targetId === profileId;
-        if (isSelf && flight.kind === "draw" && flight.card.id.startsWith("hidden-")) {
-          return null;
+      let resolved: { x: number; y: number } | null = null;
+      if (hasBox && container && containerRect) {
+        let el: Element | null = null;
+        if (isSelf) {
+          el = container.querySelector('[data-self-hand-target="true"]');
+        } else if (isLarge) {
+          el = container.querySelector(`[data-player-tile-id="${targetId}"]`);
+        } else {
+          el =
+            container.querySelector(`[data-seat-player-id="${targetId}"] .game-avatar-shell`) ||
+            container.querySelector(`[data-seat-player-id="${targetId}"]`);
         }
-        const opponent = opponents.find(({ player }) => player.id === flight.targetId);
-        const target = resolveTarget(flight.targetId, isSelf, opponent?.seat);
-        if (!target) return null;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          resolved = {
+            x: rect.left + rect.width / 2 - containerRect.left,
+            y: rect.top + rect.height / 2 - containerRect.top,
+          };
+        }
+      }
 
-        const isNeutral = flight.kind === "neutral-draw";
-        const showFront = !isNeutral && (flight.showFace ?? (isSelf && flight.kind !== "deal" && !flight.card.id.startsWith("hidden-")));
-        const midTilt = (flight.batchIndex ?? 0) % 2 === 0 ? -7 : 7;
+      if (!resolved) {
+        if (isSelf) {
+          resolved = { x: width * 0.51, y: height * 0.86 };
+        } else if (isLarge) {
+          const idx = Math.max(0, game.players.findIndex((p) => p.id === targetId));
+          const cols = Math.min(5, Math.max(2, game.players.length));
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          resolved = {
+            x: width * (0.18 + (col / Math.max(1, cols - 1)) * 0.64),
+            y: height * (0.14 + Math.min(2, row) * 0.06),
+          };
+        } else if (seat) {
+          const fallback = opponentFallbackRatios[seat];
+          resolved = { x: width * fallback.rx, y: height * fallback.ry };
+        }
+      }
 
-        return <motion.div
-          key={flight.id}
-          className={`uno-card-flight draw-flight ${isSelf ? "draw-to-self" : isLarge ? "draw-to-roster" : "draw-to-opponent"} ${isNeutral ? "is-neutral" : ""}`}
-          initial={{ left: "var(--draw-pile-x)", top: "var(--draw-pile-y)", x: "-50%", y: "-50%", scale: 0.68, rotate: -14, opacity: 0.2 }}
-          animate={{
-            left: target.left,
-            top: target.top,
-            x: "-50%",
-            y: "-50%",
-            scale: [0.68, isSelf ? 0.88 : isLarge ? 0.48 : 0.56, isSelf ? 0.68 : isLarge ? 0.3 : 0.36],
-            rotate: [-14, midTilt, 0],
-            opacity: [0.35, 1, 0.96],
-          }}
-          exit={{ scale: 0.2, opacity: 0 }}
-          transition={{ duration: isSelf ? 0.28 : 0.33, delay: flight.delay ?? 0, ease: [0.22, 1, 0.36, 1] }}
+      baseTargetCache.set(targetId, resolved);
+      return resolved;
+    };
+
+    const eliminatedIds = new Set(
+      game.players.filter((player) => player.eliminated).map((player) => player.id),
+    );
+
+    return flights.flatMap((flight) => {
+      if (flight.targetId && eliminatedIds.has(flight.targetId)) return [];
+      const isSelf = flight.targetId === profileId;
+      if (isSelf && flight.kind === "draw" && flight.card.id.startsWith("hidden-")) {
+        return [];
+      }
+      const isNeutral = flight.kind === "neutral-draw";
+      const opponent = opponents.find(({ player }) => player.id === flight.targetId);
+      const baseTarget = isNeutral
+        ? { x: originX + 18, y: originY + 34 }
+        : resolveBaseTarget(flight.targetId, isSelf, opponent?.seat);
+      if (!baseTarget) return [];
+
+      const batchTotal = Math.max(1, flight.totalCount ?? 1);
+      const batchIndex = flight.batchIndex ?? 0;
+      const centeredIndex = batchIndex - (batchTotal - 1) / 2;
+      const fanStep = isSelf ? Math.min(18, Math.round(136 / batchTotal)) : 4;
+      const targetX = baseTarget.x + (isNeutral ? 0 : centeredIndex * fanStep);
+      const targetY = baseTarget.y + (isNeutral ? 0 : isSelf ? Math.abs(centeredIndex) * 2.4 : 0);
+
+      const dx = Math.round(targetX - originX);
+      const dy = Math.round(targetY - originY);
+      const arcLift = isNeutral ? 14 : Math.min(48, Math.max(18, Math.abs(dy) * 0.14));
+      const midX = Math.round(dx * 0.45);
+      const midY = Math.round(dy * 0.42 - arcLift);
+      const showFront = !isNeutral && (flight.showFace ?? (isSelf && flight.kind !== "deal" && !flight.card.id.startsWith("hidden-")));
+      const endRotate = isNeutral ? -18 : isSelf ? Number((centeredIndex * 2.2).toFixed(1)) : 0;
+      const midRotate = batchIndex % 2 === 0 ? -12 : -4;
+      const midScale = isNeutral ? 0.96 : isSelf ? 0.98 : isLarge ? 0.62 : 0.68;
+      const endScale = isNeutral ? 0.92 : isSelf ? 0.86 : isLarge ? 0.34 : 0.4;
+      const duration = flight.durationSec ?? (isNeutral ? 0.4 : isSelf ? 0.31 : 0.34);
+
+      return [{
+        flight,
+        originX: Math.round(originX),
+        originY: Math.round(originY),
+        dx,
+        dy,
+        midX,
+        midY,
+        midScale,
+        endScale,
+        midRotate,
+        endRotate,
+        duration,
+        isSelf,
+        isNeutral,
+        showFront,
+      }];
+    });
+  }, [flights, game.players, profileId, isLarge, opponents, tableAreaRef]);
+
+  if (computedFlights.length === 0) return null;
+
+  return (
+    <div className="draw-flight-layer" aria-hidden="true">
+      {computedFlights.map((item) => (
+        <div
+          key={item.flight.id}
+          className="draw-flight-anchor"
+          style={{ left: `${item.originX}px`, top: `${item.originY}px` }}
         >
-          {isNeutral
-            ? <div className="draw-flight-neutral-card" />
-            : showFront
-              ? <CardView card={flight.card} small />
-              : <CardBack className="flight-card-back" />}
-        </motion.div>;
-      })}
-    </AnimatePresence>
-  </div>;
+          <motion.div
+            className={`uno-card-flight draw-flight ${item.isSelf ? "draw-to-self" : isLarge ? "draw-to-roster" : "draw-to-opponent"} ${item.isNeutral ? "is-neutral" : ""}`}
+            initial={{ x: 0, y: 0, scale: 0.9, rotate: -32, opacity: 0.86 }}
+            animate={
+              item.isNeutral
+                ? {
+                    x: [0, Math.round(item.dx * 0.5), item.dx],
+                    y: [0, -10, item.dy],
+                    scale: [0.92, 0.98, 0.92],
+                    rotate: [-32, -24, -18],
+                    opacity: [0.76, 0.96, 0.84],
+                  }
+                : {
+                    x: [0, item.midX, item.dx, item.dx],
+                    y: [0, item.midY, item.dy, item.dy],
+                    scale: [0.9, item.midScale, item.endScale, item.endScale * 0.98],
+                    rotate: [-32, item.midRotate, item.endRotate, item.endRotate],
+                    opacity: [0.88, 1, 1, 0],
+                  }
+            }
+            transition={
+              item.isNeutral
+                ? { duration: item.duration, ease: [0.22, 1, 0.36, 1] }
+                : {
+                    duration: item.duration,
+                    delay: item.flight.delay ?? 0,
+                    times: [0, 0.45, 0.88, 1],
+                    ease: [0.22, 1, 0.36, 1],
+                  }
+            }
+          >
+            {item.isNeutral
+              ? <div className="draw-flight-neutral-card" />
+              : item.showFront
+                ? <CardView card={item.flight.card} small />
+                : <CardBack className="flight-card-back" />}
+          </motion.div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function GameActionEffects({ game, profileId }: { game: GameState; profileId: string }) {

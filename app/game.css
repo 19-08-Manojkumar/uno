@@ -1008,7 +1008,13 @@
   flex: 0 0 auto;
   margin-left: var(--hand-overlap, clamp(-26px, -1.8vw, -16px));
   transform-origin: 50% 100%;
-  transition: z-index 0.15s ease;
+  will-change: transform, opacity;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease-out, margin-left 0.22s cubic-bezier(0.22, 1, 0.36, 1), z-index 0.15s ease;
+}
+
+.uno-game-screen .player-hand-row .hand > .hand-card-slot.is-landing-hidden {
+  opacity: 0;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.06s linear, margin-left 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .uno-game-screen .player-hand-row .hand > div:first-child {
@@ -1360,10 +1366,24 @@
 
 .uno-game-screen .draw-flight-layer {
   z-index: 26;
+  contain: layout style size;
+  overflow: hidden;
+}
+
+.uno-game-screen .draw-flight-anchor {
+  position: absolute;
+  width: max-content;
+  height: max-content;
+  transform: translate3d(-50%, -50%, 0);
+  pointer-events: none;
+  contain: layout style;
 }
 
 .uno-game-screen .draw-flight-layer .uno-card-flight {
-  position: absolute;
+  position: relative;
+  inset: auto;
+  transform-origin: center center;
+  will-change: transform, opacity;
 }
 
 .uno-game-screen .draw-flight-layer .uno-card-back {
@@ -3983,8 +4003,14 @@
 }
 
 /* Multi-Card Draw Animation Glow, Neutral Card Cue & +N Badges */
-.uno-game-screen .draw-flight-layer .uno-card-flight.draw-flight {
-  filter: drop-shadow(0 8px 16px rgba(15, 10, 8, 0.52)) drop-shadow(0 0 10px rgba(255, 224, 130, 0.35));
+.uno-game-screen .draw-flight-layer .uno-card-flight.draw-flight .uno-card,
+.uno-game-screen .draw-flight-layer .uno-card-flight.draw-flight .uno-card-back {
+  box-shadow: 0 10px 22px rgba(15, 10, 8, 0.48), 0 0 0 1px rgba(255, 224, 130, 0.28);
+}
+
+.uno-game-screen .uno-draw-pile.drawing-pulse .deck-top-face {
+  transform: translate3d(2px, -5px, 0);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .uno-game-screen .draw-flight-neutral-card {
